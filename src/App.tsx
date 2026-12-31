@@ -702,7 +702,7 @@ function SignStudioApp() {
           </button>
         </div>
         {isDesktop && !hasMacWindowButtons && (
-          <WindowControls windowsStyle={desktopOs === "windows"} onError={(error) => notify(error, "error")} />
+          <WindowControls windowsStyle={desktopOs === "windows"} roundedFrame={desktopOs === "linux"} onError={(error) => notify(error, "error")} />
         )}
       </div>
 

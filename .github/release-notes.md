@@ -9,6 +9,11 @@
 
 Linux device connections require `usbmuxd`. macOS builds are ad-hoc signed and have no Apple notarization. Windows installers have no Authenticode signature.
 
+### SignStudio 1.0.4
+
+- Windows 11: the frameless window has rounded corners, a native shadow, and a thin border again.
+- Linux: the window has rounded corners and a subtle border. Corners square off when maximized. Requires a compositing desktop such as GNOME or KDE.
+
 ### SignStudio 1.0.3
 
 - The tab row and window controls now share one line. Drag the empty space beside the tabs to move the window.

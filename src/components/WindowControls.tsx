@@ -5,10 +5,12 @@ import { useI18n } from "../lib/i18n";
 
 interface WindowControlsProps {
   windowsStyle: boolean;
+  /** Linux: draw rounded corners + hairline border ourselves (transparent window). */
+  roundedFrame?: boolean;
   onError: (message: string) => void;
 }
 
-export function WindowControls({ windowsStyle, onError }: WindowControlsProps) {
+export function WindowControls({ windowsStyle, roundedFrame = false, onError }: WindowControlsProps) {
   const { t } = useI18n();
   const [maximized, setMaximized] = useState(false);
 
@@ -27,6 +29,16 @@ export function WindowControls({ windowsStyle, onError }: WindowControlsProps) {
       void unlisten.then((off) => off?.()).catch(() => {});
     };
   }, []);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle("rounded-frame", roundedFrame);
+    root.toggleAttribute("data-window-maximized", roundedFrame && maximized);
+    return () => {
+      root.classList.remove("rounded-frame");
+      root.removeAttribute("data-window-maximized");
+    };
+  }, [roundedFrame, maximized]);
 
   const actions = [
     { label: t("window_minimize"), Icon: Minus, run: () => getCurrentWindow().minimize() },

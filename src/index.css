@@ -47,6 +47,37 @@
   background: rgba(148, 163, 184, 0.38);
 }
 
+/* Linux frameless window: the OS window is transparent, we draw the rounded frame. */
+html.rounded-frame,
+html.rounded-frame body {
+  background: transparent;
+}
+
+html.rounded-frame #root {
+  position: relative;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--canvas);
+}
+
+html.rounded-frame #root::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2147483647;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.09);
+  pointer-events: none;
+}
+
+html.rounded-frame[data-window-maximized] #root {
+  border-radius: 0;
+}
+
+html.rounded-frame[data-window-maximized] #root::after {
+  display: none;
+}
+
 .window-drag-space[data-tauri-drag-region] {
   app-region: drag;
 }

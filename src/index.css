@@ -46,3 +46,40 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.38);
 }
+
+.update-progress {
+  appearance: none;
+  overflow: hidden;
+  border: 0;
+  border-radius: 999px;
+  background: var(--surface-3);
+}
+
+.update-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.update-progress::-webkit-progress-value {
+  border-radius: inherit;
+  background: linear-gradient(90deg, #8b77ff, #38bdf8);
+  transition: width 180ms ease-out;
+}
+
+.update-progress::-moz-progress-bar {
+  border-radius: inherit;
+  background: linear-gradient(90deg, #8b77ff, #38bdf8);
+}
+
+.update-progress:indeterminate {
+  background: linear-gradient(90deg, #8b77ff, #38bdf8) -65% center / 40% 100% no-repeat var(--surface-3);
+  animation: update-progress-sweep 1.6s ease-in-out infinite;
+}
+
+@keyframes update-progress-sweep {
+  to { background-position: 165% center; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .update-progress:indeterminate { animation: none; background-position: center; }
+  .update-progress::-webkit-progress-value { transition: none; }
+}

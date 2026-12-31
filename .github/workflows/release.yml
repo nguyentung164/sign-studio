@@ -144,7 +144,7 @@ jobs:
           fi
           updater_assets+=("${appimages[0]}")
 
-          node .github/scripts/make-latest-json.mjs "$TAG" release-assets release-assets/latest.json
+          node .github/scripts/make-latest-json.mjs "$TAG" release-assets release-assets/latest.json .github/release-notes.md
           cat release-assets/latest.json
 
           for asset in "${installers[@]}" "${updater_assets[@]}"; do

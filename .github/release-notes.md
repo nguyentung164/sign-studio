@@ -9,6 +9,12 @@
 
 Linux device connections require `usbmuxd`. macOS builds are ad-hoc signed and have no Apple notarization. Windows installers have no Authenticode signature.
 
+### SignStudio 1.0.2
+
+- The redesigned update dialog shows the current and next versions, release notes, download progress, and signature verification.
+- Automatic checks and downloads run in the background. Choose **Install & restart** when ready. SignStudio waits for active IPA signing and installation jobs to finish.
+- Retry a failed download or skip a version. A manual update check can find a skipped version again.
+
 ### SignStudio 1.0.1
 
 - New: silent in-app updates. SignStudio checks GitHub Releases in the background, downloads signed updates (verified with the updater public key) and offers a one-click restart. It never restarts during a signing or install job. Toggle it in **Settings → App Updates**.

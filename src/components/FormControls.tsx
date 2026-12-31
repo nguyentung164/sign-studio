@@ -219,6 +219,7 @@ export const TonalCheckbox: React.FC<TonalCheckboxProps> = ({
 
 interface TonalSwitchProps {
   checked: boolean;
+  labelledBy?: string;
   onChange?: (checked: boolean) => void;
   tone?: "indigo" | "emerald" | "sky";
 }
@@ -231,6 +232,7 @@ const switchToneMap: Record<NonNullable<TonalSwitchProps["tone"]>, string> = {
 
 export const TonalSwitch: React.FC<TonalSwitchProps> = ({
   checked,
+  labelledBy,
   onChange,
   tone = "indigo",
 }) => {
@@ -253,6 +255,7 @@ export const TonalSwitch: React.FC<TonalSwitchProps> = ({
     <button
       type="button"
       role="switch"
+      aria-labelledby={labelledBy}
       aria-checked={checked}
       onClick={() => onChange(!checked)}
       className="cursor-pointer inline-flex"

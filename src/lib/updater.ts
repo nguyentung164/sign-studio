@@ -1,167 +1,214 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { getVersion } from "@tauri-apps/api/app";
-import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
+import { check, type Update } from "@tauri-apps/plugin-updater";
 
 const AUTO_UPDATE_KEY = "signstudio.autoUpdate";
+const SKIPPED_VERSION_KEY = "signstudio.skippedUpdateVersion";
 const FIRST_CHECK_DELAY_MS = 8_000;
 const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+export const RELEASES_URL = "https://github.com/nguyentung164/sign-studio/releases";
 
 export type UpdatePhase =
   | "idle"
   | "checking"
   | "upToDate"
+  | "available"
   | "downloading"
+  | "verifying"
   | "ready"
-  | "installing"
-  | "error";
+  | "installing";
 
-export interface AppUpdaterState {
-  currentVersion: string | null;
-  autoUpdate: boolean;
-  phase: UpdatePhase;
-  newVersion: string | null;
-  notes: string | null;
-  progress: number | null;
-  error: string | null;
-  lastChecked: Date | null;
-  setAutoUpdate: (enabled: boolean) => void;
-  checkNow: () => Promise<void>;
-  restartToUpdate: () => Promise<void>;
+interface DownloadProgress {
+  received: number;
+  total: number | null;
 }
 
-/**
- * Silent in-app updater.
- * - Checks GitHub Releases (latest.json) shortly after launch and every 6 hours.
- * - Downloads the signed update in the background.
- * - macOS / Linux: installs immediately (replaces the app on disk while it keeps running),
- *   so the next launch is already the new version; "Restart" just applies it now.
- * - Windows: the installer must close the app, so it runs only when the user restarts
- *   (never in the middle of a signing/install job).
- */
-export function useAppUpdater(os: string | undefined): AppUpdaterState {
+interface UpdateInfo {
+  version: string;
+  currentVersion: string;
+  notes?: string;
+  publishedAt?: string;
+}
+
+export function useAppUpdater(
+  os: string | undefined,
+  appOperation: RefObject<"batch" | "update" | null>,
+) {
   const [currentVersion, setCurrentVersion] = useState<string | null>(null);
-  const [autoUpdate, setAutoUpdateState] = useState<boolean>(
-    () => localStorage.getItem(AUTO_UPDATE_KEY) !== "false"
+  const [autoUpdate, setAutoUpdateState] = useState(
+    () => localStorage.getItem(AUTO_UPDATE_KEY) !== "false",
   );
+  const autoUpdateRef = useRef(autoUpdate);
   const [phase, setPhase] = useState<UpdatePhase>("idle");
-  const [newVersion, setNewVersion] = useState<string | null>(null);
-  const [notes, setNotes] = useState<string | null>(null);
-  const [progress, setProgress] = useState<number | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [progress, setProgress] = useState<DownloadProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lastChecked, setLastChecked] = useState<Date | null>(null);
+  const [installed, setInstalled] = useState(false);
 
-  const updateRef = useRef<Update | null>(null);
-  const installedRef = useRef(false);
-  const busyRef = useRef(false);
+  const active = useRef<{ resource: Update; downloaded: boolean; installed: boolean } | null>(null);
+  const busy = useRef(false);
 
   useEffect(() => {
     getVersion().then(setCurrentVersion).catch(() => {});
   }, []);
 
-  const runCheck = useCallback(
-    async (manual: boolean) => {
-      if (busyRef.current || !os) return;
-      // An update is already downloaded and waiting for restart
-      if (updateRef.current && (phase === "ready" || phase === "installing")) return;
-      busyRef.current = true;
+  const download = useCallback(async (update: NonNullable<typeof active.current>) => {
+    let received = 0;
+    let total: number | null = null;
+    setError(null);
+    setPhase("downloading");
+    setProgress({ received, total });
+    try {
+      await update.resource.download((event) => {
+        if (event.event === "Started") total = event.data.contentLength || null;
+        if (event.event === "Progress") received += event.data.chunkLength;
+        if (event.event === "Finished") setPhase("verifying");
+        setProgress({ received, total });
+      }, { timeout: 5 * 60 * 1000 });
+      update.downloaded = true;
+      setPhase("ready");
+    } catch (e) {
+      setError(String(e));
+      setPhase("available");
+    }
+  }, []);
+
+  const runCheck = useCallback(async (manual: boolean): Promise<boolean> => {
+    if (!os) return false;
+    const previous = active.current;
+    if (busy.current || appOperation.current === "update" || previous?.downloaded || (manual && previous)) {
+      return previous !== null;
+    }
+
+    busy.current = true;
+    if (manual) setError(null);
+    setPhase("checking");
+    try {
+      const resource = await check({ timeout: 30_000 });
+      setLastChecked(new Date());
+      if (previous) await previous.resource.close().catch(() => {});
+      active.current = null;
+      setUpdateInfo(null);
+      setProgress(null);
       setError(null);
-      if (manual) setPhase("checking");
-      try {
-        const update = await check({ timeout: 30_000 });
-        setLastChecked(new Date());
-        if (!update) {
-          setPhase(manual ? "upToDate" : "idle");
-          return;
-        }
-        updateRef.current = update;
-        setNewVersion(update.version);
-        setNotes(update.body ?? null);
-        setPhase("downloading");
-        setProgress(0);
-
-        let total = 0;
-        let received = 0;
-        await update.download((event) => {
-          if (event.event === "Started") {
-            total = event.data.contentLength ?? 0;
-          } else if (event.event === "Progress") {
-            received += event.data.chunkLength;
-            if (total > 0) setProgress(Math.min(100, Math.round((received / total) * 100)));
-          } else if (event.event === "Finished") {
-            setProgress(100);
-          }
-        });
-
-        if (os !== "windows") {
-          await update.install();
-          installedRef.current = true;
-        }
-        setPhase("ready");
-      } catch (e: unknown) {
-        setLastChecked(new Date());
-        // Background checks stay silent (offline, rate limit...); only surface manual errors
-        if (manual) {
-          setError(String(e));
-          setPhase("error");
-        } else {
-          setPhase("idle");
-        }
-      } finally {
-        busyRef.current = false;
+      if (!resource) {
+        setPhase(manual ? "upToDate" : "idle");
+        return false;
       }
-    },
-    [os, phase]
-  );
 
-  const runCheckRef = useRef(runCheck);
-  runCheckRef.current = runCheck;
+      if (localStorage.getItem(SKIPPED_VERSION_KEY) === resource.version) {
+        if (!manual) {
+          await resource.close().catch(() => {});
+          setPhase("idle");
+          return false;
+        }
+        localStorage.removeItem(SKIPPED_VERSION_KEY);
+      }
+
+      const update = { resource, downloaded: false, installed: false };
+      active.current = update;
+      setCurrentVersion(resource.currentVersion);
+      setUpdateInfo({
+        version: resource.version,
+        currentVersion: resource.currentVersion,
+        notes: resource.body,
+        publishedAt: resource.date,
+      });
+      setPhase("available");
+      if (!manual && autoUpdateRef.current) await download(update);
+      return true;
+    } catch (e) {
+      if (manual) setError(String(e));
+      setPhase(previous ? "available" : "idle");
+      return false;
+    } finally {
+      busy.current = false;
+    }
+  }, [appOperation, download, os]);
 
   useEffect(() => {
     if (!autoUpdate || !os) return;
-    const first = setTimeout(() => runCheckRef.current(false), FIRST_CHECK_DELAY_MS);
-    const interval = setInterval(() => runCheckRef.current(false), CHECK_INTERVAL_MS);
+    const first = setTimeout(() => void runCheck(false), FIRST_CHECK_DELAY_MS);
+    const interval = setInterval(() => void runCheck(false), CHECK_INTERVAL_MS);
     return () => {
       clearTimeout(first);
       clearInterval(interval);
     };
-  }, [autoUpdate, os]);
+  }, [autoUpdate, os, runCheck]);
 
-  const setAutoUpdate = useCallback((enabled: boolean) => {
+  const setAutoUpdate = (enabled: boolean) => {
     localStorage.setItem(AUTO_UPDATE_KEY, String(enabled));
+    autoUpdateRef.current = enabled;
     setAutoUpdateState(enabled);
-  }, []);
+  };
 
-  const checkNow = useCallback(() => runCheckRef.current(true), []);
+  const downloadNow = async () => {
+    const update = active.current;
+    if (!update || update.downloaded || busy.current) return;
+    busy.current = true;
+    try {
+      await download(update);
+    } finally {
+      busy.current = false;
+    }
+  };
 
-  const restartToUpdate = useCallback(async () => {
-    const update = updateRef.current;
-    if (!update) return;
+  const skipVersion = () => {
+    const update = active.current;
+    if (!update || update.installed || busy.current || appOperation.current === "update") return;
+    localStorage.setItem(SKIPPED_VERSION_KEY, update.resource.version);
+    active.current = null;
+    setUpdateInfo(null);
+    setProgress(null);
+    setError(null);
+    setPhase("idle");
+    void update.resource.close().catch(() => {});
+  };
+
+  const restartToUpdate = async () => {
+    const update = active.current;
+    if (!update?.downloaded || busy.current || appOperation.current) return;
+    appOperation.current = "update";
+    setError(null);
     setPhase("installing");
     try {
-      if (!installedRef.current) {
-        // Windows: launches the installer in passive mode and exits the app
-        await update.install();
-        installedRef.current = true;
+      if (!update.installed) {
+        if (os === "windows") {
+          // Tauri hands off to the installer, which closes and restarts the app.
+          await update.resource.install({ restartAfterInstall: true });
+          return;
+        }
+        await update.resource.install();
+        update.installed = true;
+        setInstalled(true);
+        await update.resource.close().catch(() => {});
       }
       await relaunch();
-    } catch (e: unknown) {
+    } catch (e) {
+      appOperation.current = null;
       setError(String(e));
-      setPhase("error");
+      setPhase("ready");
     }
-  }, []);
+  };
 
   return {
     currentVersion,
     autoUpdate,
     phase,
-    newVersion,
-    notes,
+    update: updateInfo,
     progress,
     error,
     lastChecked,
+    installed,
     setAutoUpdate,
-    checkNow,
+    checkNow: () => runCheck(true),
+    downloadNow,
+    skipVersion,
     restartToUpdate,
   };
 }
+
+export type AppUpdaterState = ReturnType<typeof useAppUpdater>;

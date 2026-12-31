@@ -7,9 +7,11 @@ import {
   Play,
   RefreshCw,
   Settings,
+  ShieldCheck,
   Sparkles,
   Terminal,
 } from "lucide-react";
+import { AppUpdateDialog } from "./components/AppUpdateDialog";
 import { DeviceDockPicker } from "./components/DeviceDockPicker";
 import { LogDrawer } from "./components/LogDrawer";
 import { api } from "./lib/api";
@@ -63,7 +65,13 @@ function SignStudioApp() {
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [toast, setToast] = useState<{ msg: string; type: "success" | "error" } | null>(null);
 
-  const updater = useAppUpdater(platformInfo?.os);
+  const appOperation = useRef<"batch" | "update" | null>(null);
+  const updater = useAppUpdater(platformInfo?.os, appOperation);
+  const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
+
+  const checkForUpdate = async () => {
+    if (await updater.checkNow()) setUpdateDialogOpen(true);
+  };
 
   const notify = useCallback((msg: string, type: "success" | "error" = "success") => {
     setToast({ msg, type });
@@ -445,7 +453,7 @@ function SignStudioApp() {
     /^[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*(?:\.[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*)+$/.test(bid);
 
   const handleRunBatch = async () => {
-    if (queue.length === 0 || isRunning) return;
+    if (queue.length === 0 || appOperation.current) return;
 
     // Preflight validation across every queued IPA before starting heavy signing work
     for (const item of queue) {
@@ -488,6 +496,7 @@ function SignStudioApp() {
       }
     }
 
+    appOperation.current = "batch";
     setIsRunning(true);
     setLogDrawerOpen(true);
 
@@ -527,6 +536,7 @@ function SignStudioApp() {
     } catch (e: unknown) {
       notify(String(e), "error");
     } finally {
+      appOperation.current = null;
       setIsRunning(false);
       await refreshVault();
     }
@@ -566,7 +576,8 @@ function SignStudioApp() {
         (q.options.signingMode === "ad_hoc_sign" && selectedDeviceUdids.length === 0)
     );
   const canRun =
-    !isRunning && queue.length > 0 && (noDeviceNeededAll || selectedDeviceUdids.length > 0);
+    !isRunning && updater.phase !== "installing" && queue.length > 0 &&
+    (noDeviceNeededAll || selectedDeviceUdids.length > 0);
   const errorLogCount = logs.filter((l) => l.level === "error").length;
 
   const navItems: { id: NavTab; label: string; badge?: number; accentBadge?: boolean }[] = [
@@ -638,27 +649,24 @@ function SignStudioApp() {
 
         {/* Right Controls: VI/EN Switcher + Settings */}
         <div className="flex items-center gap-2 shrink-0">
-          {(updater.phase === "ready" || updater.phase === "installing") && (
+          {updater.update && (
             <button
-              onClick={updater.restartToUpdate}
-              disabled={isRunning || updater.phase === "installing"}
-              title={
-                isRunning
-                  ? lang === "vi"
-                    ? "Đợi tác vụ hiện tại xong rồi khởi động lại"
-                    : "Wait for the current job to finish"
-                  : undefined
-              }
-              className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-50 disabled:cursor-not-allowed text-emerald-200 text-[11px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+              type="button"
+              onClick={() => setUpdateDialogOpen(true)}
+              aria-label={t("update_details")}
+              title={t("update_details")}
+              className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-indigo-400 ${updater.phase === "ready"
+                ? "bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                : "bg-indigo-500/15 text-indigo-200 hover:bg-indigo-500/25"}`}
             >
-              {updater.phase === "installing" ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              {updater.phase === "downloading" || updater.phase === "verifying" || updater.phase === "installing" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : updater.phase === "ready" ? (
+                <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
               ) : (
-                <RefreshCw className="w-3.5 h-3.5" />
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
               )}
-              {lang === "vi"
-                ? `v${updater.newVersion} sẵn sàng · Khởi động lại`
-                : `v${updater.newVersion} ready · Restart`}
+              v{updater.update.version}
             </button>
           )}
           <div className="inline-flex items-center p-0.5 rounded-lg bg-[#11141c]">
@@ -771,7 +779,8 @@ function SignStudioApp() {
             autoCleanupAfterInstall={db.autoCleanupAfterInstall}
             platformInfo={platformInfo}
             updater={updater}
-            isRunning={isRunning}
+            onCheckForUpdate={checkForUpdate}
+            onOpenUpdateDetails={() => setUpdateDialogOpen(true)}
             onRefreshAll={refreshVault}
             onNotify={notify}
           />
@@ -865,6 +874,15 @@ function SignStudioApp() {
           </button>
         </div>
       </footer>
+
+      {updateDialogOpen && updater.update && (
+        <AppUpdateDialog
+          updater={updater}
+          isRunning={isRunning}
+          queuedCount={queue.length}
+          onClose={() => setUpdateDialogOpen(false)}
+        />
+      )}
 
       {/* ==================== SINGLE UNIFIED SLIDE-UP LOG SHEET ==================== */}
       <LogDrawer

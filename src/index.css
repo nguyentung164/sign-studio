@@ -47,6 +47,10 @@
   background: rgba(148, 163, 184, 0.38);
 }
 
+.window-drag-space[data-tauri-drag-region] {
+  app-region: drag;
+}
+
 .update-progress {
   appearance: none;
   overflow: hidden;

@@ -11,6 +11,10 @@ const translations = {
     nav_devices: "Thiết bị",
     nav_sources: "Kho App",
     nav_settings: "Cài đặt",
+    window_minimize: "Thu nhỏ cửa sổ",
+    window_maximize: "Phóng to cửa sổ",
+    window_restore: "Khôi phục cửa sổ",
+    window_close: "Đóng cửa sổ",
 
     // Common
     add: "Thêm",
@@ -330,6 +334,10 @@ const translations = {
     nav_devices: "Devices",
     nav_sources: "Sources",
     nav_settings: "Settings",
+    window_minimize: "Minimize window",
+    window_maximize: "Maximize window",
+    window_restore: "Restore window",
+    window_close: "Close window",
 
     // Common
     add: "Add",

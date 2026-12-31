@@ -9,6 +9,11 @@
 
 Linux device connections require `usbmuxd`. macOS builds are ad-hoc signed and have no Apple notarization. Windows installers have no Authenticode signature.
 
+### SignStudio 1.0.3
+
+- The tab row and window controls now share one line. Drag the empty space beside the tabs to move the window.
+- macOS uses the native red, yellow, and green controls. On Windows and Linux, the controls in the top-right corner minimize, maximize, restore, and close the window.
+
 ### SignStudio 1.0.2
 
 - The redesigned update dialog shows the current and next versions, release notes, download progress, and signature verification.

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
@@ -14,6 +15,7 @@ import {
 import { AppUpdateDialog } from "./components/AppUpdateDialog";
 import { DeviceDockPicker } from "./components/DeviceDockPicker";
 import { LogDrawer } from "./components/LogDrawer";
+import { WindowControls } from "./components/WindowControls";
 import { api } from "./lib/api";
 import { I18nProvider, useI18n } from "./lib/i18n";
 import { useAppUpdater } from "./lib/updater";
@@ -579,6 +581,11 @@ function SignStudioApp() {
     !isRunning && updater.phase !== "installing" && queue.length > 0 &&
     (noDeviceNeededAll || selectedDeviceUdids.length > 0);
   const errorLogCount = logs.filter((l) => l.level === "error").length;
+  const isDesktop = isTauri();
+  const desktopOs = platformInfo?.os ?? (navigator.userAgent.includes("Macintosh")
+    ? "macos"
+    : navigator.userAgent.includes("Windows") ? "windows" : "linux");
+  const hasMacWindowButtons = isDesktop && desktopOs === "macos";
 
   const navItems: { id: NavTab; label: string; badge?: number; accentBadge?: boolean }[] = [
     { id: "signer", label: t("nav_signer"), badge: queue.length || undefined },
@@ -599,21 +606,9 @@ function SignStudioApp() {
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#0b0d12] text-[#f4f6fb] overflow-hidden select-none">
-      {/* ==================== UNIFIED BORDERLESS TOP NAVIGATION BAR ==================== */}
-      <header className="px-4 py-2.5 flex items-center justify-between gap-3 shrink-0">
-        {/* Brand */}
-        <div className="flex items-center gap-2.5 shrink-0">
-          <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-[#7c6cff] to-[#38bdf8] flex items-center justify-center shadow-lg shadow-indigo-500/30">
-            <Sparkles className="w-4 h-4 text-white" />
-          </div>
-          <div className="flex items-baseline gap-2">
-            <span className="text-[13.5px] font-bold tracking-tight text-white">SignStudio</span>
-            <span className="text-[10.5px] text-slate-500 font-medium">
-              {platformInfo?.os === "windows" ? "Windows" : "macOS"}
-            </span>
-          </div>
-        </div>
-
+      <div data-tauri-drag-region={isDesktop || undefined} className="flex shrink-0 items-center gap-2 px-3.5 py-2">
+        <div data-tauri-drag-region={isDesktop || undefined} aria-hidden="true"
+          className={`window-drag-space flex-1 self-stretch ${hasMacWindowButtons ? "min-w-20" : "min-w-4"}`} />
         {/* Center Pill Navigation */}
         <nav className="flex items-center gap-0.5 p-1 rounded-xl bg-[#11141c]">
           {navItems.map((item) => {
@@ -647,7 +642,9 @@ function SignStudioApp() {
           })}
         </nav>
 
-        {/* Right Controls: VI/EN Switcher + Settings */}
+        <div data-tauri-drag-region={isDesktop || undefined} aria-hidden="true" className="window-drag-space min-w-4 flex-1 self-stretch" />
+
+        {/* Update, language and settings */}
         <div className="flex items-center gap-2 shrink-0">
           {updater.update && (
             <button
@@ -704,7 +701,10 @@ function SignStudioApp() {
             <Settings className="w-4 h-4" />
           </button>
         </div>
-      </header>
+        {isDesktop && !hasMacWindowButtons && (
+          <WindowControls windowsStyle={desktopOs === "windows"} onError={(error) => notify(error, "error")} />
+        )}
+      </div>
 
       {/* ==================== MAIN WORKSPACE ==================== */}
       <main className="flex-1 min-h-0 overflow-hidden relative">

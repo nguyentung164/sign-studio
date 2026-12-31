@@ -107,10 +107,10 @@ jobs:
           test "$TAG" = "v$(node -p 'require("./package.json").version')"
           test "$TAG" = "v$(node -p 'require("./src-tauri/tauri.conf.json").version')"
 
-          shopt -s nullglob
+          shopt -s nullglob globstar
           installers=()
           for expected in macOS-Apple-Silicon:dmg macOS-Intel:dmg Windows-x64:exe Windows-x64:msi Linux-x64:deb Linux-x64:rpm; do
-            matching=(release-assets/SignStudio-"${expected%:*}"/*."${expected#*:}")
+            matching=(release-assets/SignStudio-"${expected%:*}"/**/*."${expected#*:}")
             if [[ ${#matching[@]} != 1 || ! -s ${matching[0]:-} ]]; then
               echo "Expected one non-empty installer for $expected" >&2
               exit 1

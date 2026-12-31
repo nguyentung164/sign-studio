@@ -1,0 +1,47 @@
+[package]
+name = "sign-studio"
+version = "1.0.0"
+description = "SignStudio — Cross-platform iOS IPA Signer, Tweak Injector, GitHub IPA Builder & Multi-Device Installer"
+authors = ["Quang Tung Nguyen"]
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "sign_studio_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.22"
+plist = "1"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+walkdir = "2"
+tempfile = "3"
+ar = "0.9"
+tar = "0.4"
+flate2 = "1"
+xz2 = "0.1"
+ruzstd = "0.7"
+goblin = "0.10"
+apple-codesign = "0.29"
+x509-certificate = "0.25"
+idevice = { version = "0.1.69", default-features = false, features = ["usbmuxd", "installation_proxy", "afc", "syslog_relay", "rustls", "ring"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+futures-util = "0.3"
+jsonwebtoken = "9"
+dirs = "6"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+sha2 = "0.10"
+hex = "0.4"

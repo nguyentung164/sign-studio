@@ -1,0 +1,54 @@
+# SignStudio — Cross-Platform iOS IPA Signer & Tweak Studio
+
+Native **Tauri v2 + React 19 + Tailwind CSS v4 + Pure Rust** desktop studio for **macOS, Windows and Linux**.
+
+## Download
+
+Get installers from [GitHub Releases](https://github.com/nguyentung164/sign-studio/releases).
+
+| Platform | Packages |
+| --- | --- |
+| macOS (Apple Silicon and Intel) | `.dmg` |
+| Windows (x64) | `.exe`, `.msi` |
+| Linux (x64) | `.deb`, `.rpm` |
+
+On Linux, install and run `usbmuxd` for iOS device connections. The installer
+requires WebKitGTK 4.1 for the desktop interface.
+
+## Core Features
+- **Push-Notification-Preserving Signing Engine:**
+  - Pure-Rust `apple-codesign` engine for `.p12` + `.mobileprovision` (plus automatic macOS Keychain integration on macOS).
+  - **Preserve Original Bundle ID (Push Mode)**: keeps `CFBundleIdentifier` intact while signing with your Explicit Ad Hoc Profile entitlements (`aps-environment: production`, `App Groups`, `Communication Notifications`, `Time-Sensitive`), enabling Apple APNs Push Notifications with a personal $99 Apple Developer account.
+  - Supports **Certificate Sign & Install**, **Sign & Export IPA**, **Normal Install**, and **Ad-hoc Sign (Jailbreak/TrollStore)**.
+- **Batch Queue & Multi-Device Sequential Installer:**
+  - Queue N `.ipa` files × M target iOS devices (USB & Wi-Fi via pure-Rust `idevice` + `usbmuxd`, plus `xcrun devicectl` CoreDevice on macOS).
+  - Configurable AFC upload chunk size (1–16 MB) and collapsible **Show/Hide live execution log drawer**.
+- **IPA Inspector, Patcher & Tweak Injector:**
+  - Auto-extracts real iOS App Icons (including Apple CgBI PNG un-crushing), checks Mach-O encryption, classifies `.appex` PlugIns (Notification Service/Content, Safari, Share, Widget).
+  - Change App Display Name, Custom Bundle ID, Version, Min iOS, App Icon, File Sharing, Remove SupportedDevices / Watch App, Fix Keychain Groups.
+  - Pure-Rust `.deb` / `.dylib` / `.framework` / `.zip` injector with Mach-O `LC_LOAD_DYLIB` patching and runtime hooking framework options (**ElleKit**, **Cydia Substrate**, **Substitute**, **Sideload Spoofer**).
+- **GitHub IPA Builder:**
+  - **Local Release Builder**: paste any GitHub release URL (e.g. `https://github.com/mumuisdog/ThreadsPulse/releases/tag/v1.38.0`), pick `.deb`/tweak assets + decrypted base IPA (local or URL), build & queue in 1 click.
+  - **GitHub Actions Remote**: trigger `workflow_dispatch`, monitor runs, and download `.ipa` artifacts directly.
+- **1-Click Push Profile Creator (App Store Connect API `.p8`):**
+  - Generate Explicit Bundle ID + Push + App Groups + Communication + Ad Hoc `.mobileprovision` directly from SignStudio without opening Apple Developer Portal.
+- **Device Manager & AltStore / Feather Sources:**
+  - Inspect connected USB/Wi-Fi devices, copy UDID, list/uninstall apps, capture crash console logs (syslog), and browse AltStore/Feather JSON repos.
+
+## Development
+```bash
+pnpm install
+pnpm tauri dev
+```
+
+## Build a production app
+```bash
+pnpm tauri build
+```
+Pushing a version tag such as `v1.0.0` builds the listed installers through
+GitHub Actions and publishes them together after all platforms succeed.
+
+## License
+
+SignStudio is available under the [MIT License](LICENSE). See
+[Third-party notices](THIRD-PARTY-NOTICES.md) for dependency licensing.

@@ -1,0 +1,129 @@
+name: Release SignStudio
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS-Apple-Silicon
+            os: macos-15
+            target: aarch64-apple-darwin
+            bundles: dmg
+          - name: macOS-Intel
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            bundles: dmg
+          - name: Windows-x64
+            os: windows-2025
+            target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+          - name: Linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: deb,rpm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev liblzma-dev rpm
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.23.0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          key: ${{ matrix.target }}
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Build installers
+        run: pnpm tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} -- --locked
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SignStudio-${{ matrix.name }}
+          if-no-files-found: error
+          path: |
+            src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
+            src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
+            src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
+            src-tauri/target/${{ matrix.target }}/release/bundle/rpm/*.rpm
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: SignStudio-*
+          path: release-assets
+
+      - name: Verify installers and publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$TAG" = "v$(node -p 'require("./package.json").version')"
+          test "$TAG" = "v$(node -p 'require("./src-tauri/tauri.conf.json").version')"
+
+          shopt -s nullglob
+          installers=()
+          for expected in macOS-Apple-Silicon:dmg macOS-Intel:dmg Windows-x64:exe Windows-x64:msi Linux-x64:deb Linux-x64:rpm; do
+            matching=(release-assets/SignStudio-"${expected%:*}"/*."${expected#*:}")
+            if [[ ${#matching[@]} != 1 || ! -s ${matching[0]:-} ]]; then
+              echo "Expected one non-empty installer for $expected" >&2
+              exit 1
+            fi
+            installers+=("${matching[0]}")
+          done
+
+          for asset in "${installers[@]}"; do
+            (cd "$(dirname "$asset")" && sha256sum "$(basename "$asset")")
+          done > release-assets/SHA256SUMS.txt
+
+          cp LICENSE release-assets/LICENSE.txt
+          cp THIRD-PARTY-NOTICES.md release-assets/THIRD-PARTY-NOTICES.md
+          gh release create "$TAG" --verify-tag --title "SignStudio $TAG" \
+            --notes-file .github/release-notes.md "${installers[@]}" \
+            release-assets/SHA256SUMS.txt release-assets/LICENSE.txt release-assets/THIRD-PARTY-NOTICES.md

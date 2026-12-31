@@ -1,0 +1,724 @@
+use crate::models::{SigningMode, SigningOptions, VaultCertificate, VaultProfile};
+use anyhow::{anyhow, Context, Result};
+use apple_codesign::cryptography::parse_pfx_data;
+use apple_codesign::{SettingsScope, SigningSettings, UnifiedSigner};
+use chrono::{DateTime, Utc};
+use plist::{Dictionary, Value};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+pub fn inspect_p12(path: &Path, password: &str, id: Option<String>) -> Result<VaultCertificate> {
+    let bytes = fs::read(path).with_context(|| format!("Cannot read .p12 file: {:?}", path))?;
+    let (cert, _key) = parse_pfx_data(&bytes, password)
+        .map_err(|e| anyhow!("Invalid .p12 certificate or wrong password: {}", e))?;
+
+    let common_name = cert
+        .subject_common_name()
+        .unwrap_or_else(|| "Unknown Certificate".to_string());
+
+    let team_id = extract_team_id_from_subject(&common_name)
+        .or_else(|| {
+            cert.subject_name()
+                .iter_attributes()
+                .find(|a| a.typ.as_ref() == x509_certificate::rfc4519::OID_ORGANIZATIONAL_UNIT_NAME.as_ref())
+                .and_then(|attr| attr.to_string().ok())
+        })
+        .unwrap_or_default();
+
+    let cert_type = if common_name.contains("Distribution") {
+        "Distribution".to_string()
+    } else if common_name.contains("Development") || common_name.contains("Developer") {
+        "Development".to_string()
+    } else {
+        "Other".to_string()
+    };
+
+    let not_after = cert.validity_not_after();
+    let expires_at = not_after.to_rfc3339();
+    let days_left = (not_after - Utc::now()).num_days();
+
+    let der = cert.encode_der().unwrap_or_default();
+    let sha_hex = hex::encode(Sha256::digest(&der));
+    let short_hash = sha_hex[..16].to_uppercase();
+
+    let name = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| common_name.clone());
+
+    Ok(VaultCertificate {
+        id: id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        name,
+        common_name,
+        team_id,
+        cert_type,
+        expires_at,
+        days_left,
+        p12_path: path.to_string_lossy().to_string(),
+        password: password.to_string(),
+        sha1: short_hash,
+        source: "p12".to_string(),
+    })
+}
+
+fn extract_team_id_from_subject(cn: &str) -> Option<String> {
+    let start = cn.rfind('(')?;
+    let end = cn.rfind(')')?;
+    if end > start + 1 {
+        let candidate = cn[start + 1..end].trim();
+        if candidate.len() == 10 && candidate.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+/// Pure-Rust `.mobileprovision` parser (extracts XML plist inside CMS SignedData — works on macOS & Windows).
+pub fn parse_mobileprovision_plist(path: &Path) -> Result<Dictionary> {
+    let raw = fs::read(path).with_context(|| format!("Cannot read mobileprovision: {:?}", path))?;
+    let start_marker = b"<?xml";
+    let end_marker = b"</plist>";
+
+    let start = raw
+        .windows(start_marker.len())
+        .position(|w| w == start_marker)
+        .or_else(|| raw.windows(b"<plist".len()).position(|w| w == b"<plist"))
+        .ok_or_else(|| anyhow!("No XML plist payload found inside .mobileprovision"))?;
+
+    let end_rel = raw[start..]
+        .windows(end_marker.len())
+        .position(|w| w == end_marker)
+        .ok_or_else(|| anyhow!("Malformed plist inside .mobileprovision"))?;
+
+    let xml_slice = &raw[start..start + end_rel + end_marker.len()];
+    let val = Value::from_reader_xml(std::io::Cursor::new(xml_slice))
+        .context("Failed parsing .mobileprovision XML plist")?;
+    val.into_dictionary()
+        .ok_or_else(|| anyhow!("Mobileprovision plist root is not a dictionary"))
+}
+
+pub fn inspect_mobileprovision(path: &Path, id: Option<String>) -> Result<VaultProfile> {
+    let dict = parse_mobileprovision_plist(path)?;
+
+    let name = get_str(&dict, "Name").unwrap_or_else(|| {
+        path.file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Provisioning Profile".into())
+    });
+    let uuid = get_str(&dict, "UUID").unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let team_name = get_str(&dict, "TeamName").unwrap_or_default();
+    let team_id = dict
+        .get("TeamIdentifier")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_string())
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+
+    let ent = dict
+        .get("Entitlements")
+        .and_then(|v| v.as_dictionary())
+        .ok_or_else(|| anyhow!("Entitlements missing in provisioning profile"))?;
+
+    let app_id = get_str(ent, "application-identifier").unwrap_or_default();
+    let bundle_id_pattern = app_id
+        .strip_prefix(&format!("{}.", team_id))
+        .unwrap_or(&app_id)
+        .to_string();
+    let is_wildcard = bundle_id_pattern.contains('*');
+
+    let aps_environment = get_str(ent, "aps-environment");
+    let get_task_allow = ent
+        .get("get-task-allow")
+        .and_then(|v| v.as_boolean())
+        .unwrap_or(false);
+
+    let app_groups = ent
+        .get("com.apple.security.application-groups")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_string().map(|s| s.to_string()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let communication_notifications = ent
+        .get("com.apple.developer.usernotifications.communication")
+        .and_then(|v| v.as_boolean())
+        .unwrap_or(false);
+    let time_sensitive_notifications = ent
+        .get("com.apple.developer.usernotifications.time-sensitive")
+        .and_then(|v| v.as_boolean())
+        .unwrap_or(false);
+
+    let provisioned_devices = dict
+        .get("ProvisionedDevices")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_string().map(|s| s.to_string()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let provisions_all = dict
+        .get("ProvisionsAllDevices")
+        .and_then(|v| v.as_boolean())
+        .unwrap_or(false);
+
+    let profile_type = if provisions_all {
+        "Enterprise".to_string()
+    } else if get_task_allow {
+        "Development".to_string()
+    } else if !provisioned_devices.is_empty() {
+        "Ad Hoc".to_string()
+    } else {
+        "App Store".to_string()
+    };
+
+    let (expires_at, days_left) = if let Some(d) = dict.get("ExpirationDate").and_then(|v| v.as_date()) {
+        let sys_time: std::time::SystemTime = d.into();
+        let dt: DateTime<Utc> = sys_time.into();
+        (dt.to_rfc3339(), (dt - Utc::now()).num_days())
+    } else {
+        (String::new(), 0)
+    };
+
+    Ok(VaultProfile {
+        id: id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        name,
+        uuid,
+        file_path: path.to_string_lossy().to_string(),
+        team_id,
+        team_name,
+        app_id,
+        bundle_id_pattern,
+        is_wildcard,
+        profile_type,
+        aps_environment,
+        app_groups,
+        communication_notifications,
+        time_sensitive_notifications,
+        get_task_allow,
+        provisioned_devices,
+        expires_at,
+        days_left,
+    })
+}
+
+/// Lists Apple signing identities from macOS Keychain (empty on Windows).
+pub fn list_macos_keychain_identities() -> Vec<VaultCertificate> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        let output = match Command::new("security")
+            .args(["find-identity", "-v", "-p", "codesigning"])
+            .output()
+        {
+            Ok(o) if o.status.success() => o,
+            _ => return Vec::new(),
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut results = Vec::new();
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            // Format: 1) <SHA1> "Apple Distribution: Name (TEAMID)"
+            let parts: Vec<&str> = trimmed.splitn(3, ' ').collect();
+            if parts.len() < 3 {
+                continue;
+            }
+            let sha1 = parts[1].trim().to_string();
+            let rest = parts[2].trim();
+            if let (Some(q1), Some(q2)) = (rest.find('"'), rest.rfind('"')) {
+                if q2 > q1 + 1 {
+                    let cn = rest[q1 + 1..q2].to_string();
+                    if !(cn.contains("Apple Distribution")
+                        || cn.contains("Apple Development")
+                        || cn.contains("iPhone Distribution")
+                        || cn.contains("iPhone Developer"))
+                    {
+                        continue;
+                    }
+                    let team_id = extract_team_id_from_subject(&cn).unwrap_or_default();
+                    let cert_type = if cn.contains("Distribution") {
+                        "Distribution".to_string()
+                    } else {
+                        "Development".to_string()
+                    };
+                    results.push(VaultCertificate {
+                        id: format!("keychain:{}", sha1),
+                        name: format!("{} (macOS Keychain)", cn),
+                        common_name: cn,
+                        team_id,
+                        cert_type,
+                        expires_at: String::new(),
+                        days_left: 365,
+                        p12_path: String::new(),
+                        password: String::new(),
+                        sha1,
+                        source: "keychain".to_string(),
+                    });
+                }
+            }
+        }
+        results
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Builds XML entitlements strings (main app + extension) from a provisioning profile.
+fn build_entitlements_xml(
+    app_dir: &Path,
+    profile: &VaultProfile,
+    fix_keychain_groups: bool,
+    pre_read_keychain_groups: &[String],
+) -> Result<(String, String)> {
+    let mut keychain_groups = vec![profile.app_id.clone()];
+    if fix_keychain_groups {
+        let detected = if !pre_read_keychain_groups.is_empty() {
+            pre_read_keychain_groups.to_vec()
+        } else {
+            read_original_keychain_groups(app_dir, &profile.team_id)
+        };
+        for g in detected {
+            if !keychain_groups.contains(&g) {
+                keychain_groups.push(g);
+            }
+        }
+        // Standard Meta / cross-app fallback groups if not already present
+        for extra in [
+            format!("{}.shared", profile.team_id),
+            format!("{}.platformFamily", profile.team_id),
+        ] {
+            if !keychain_groups.contains(&extra) {
+                keychain_groups.push(extra);
+            }
+        }
+    }
+
+    let mut main_dict = Dictionary::new();
+    main_dict.insert("application-identifier".into(), Value::String(profile.app_id.clone()));
+    main_dict.insert(
+        "com.apple.developer.team-identifier".into(),
+        Value::String(profile.team_id.clone()),
+    );
+    main_dict.insert("get-task-allow".into(), Value::Boolean(profile.get_task_allow));
+    main_dict.insert(
+        "keychain-access-groups".into(),
+        Value::Array(keychain_groups.iter().cloned().map(Value::String).collect()),
+    );
+    if let Some(aps) = &profile.aps_environment {
+        main_dict.insert("aps-environment".into(), Value::String(aps.clone()));
+    }
+    if !profile.app_groups.is_empty() {
+        main_dict.insert(
+            "com.apple.security.application-groups".into(),
+            Value::Array(profile.app_groups.iter().cloned().map(Value::String).collect()),
+        );
+    }
+    if profile.communication_notifications {
+        main_dict.insert(
+            "com.apple.developer.usernotifications.communication".into(),
+            Value::Boolean(true),
+        );
+    }
+    if profile.time_sensitive_notifications {
+        main_dict.insert(
+            "com.apple.developer.usernotifications.time-sensitive".into(),
+            Value::Boolean(true),
+        );
+    }
+
+    let mut ext_dict = Dictionary::new();
+    ext_dict.insert("application-identifier".into(), Value::String(profile.app_id.clone()));
+    ext_dict.insert(
+        "com.apple.developer.team-identifier".into(),
+        Value::String(profile.team_id.clone()),
+    );
+    ext_dict.insert("get-task-allow".into(), Value::Boolean(profile.get_task_allow));
+    ext_dict.insert(
+        "keychain-access-groups".into(),
+        Value::Array(keychain_groups.into_iter().map(Value::String).collect()),
+    );
+    if !profile.app_groups.is_empty() {
+        ext_dict.insert(
+            "com.apple.security.application-groups".into(),
+            Value::Array(profile.app_groups.iter().cloned().map(Value::String).collect()),
+        );
+    }
+
+    let mut main_buf = Vec::new();
+    Value::Dictionary(main_dict).to_writer_xml(&mut main_buf)?;
+    let mut ext_buf = Vec::new();
+    Value::Dictionary(ext_dict).to_writer_xml(&mut ext_buf)?;
+
+    Ok((String::from_utf8(main_buf)?, String::from_utf8(ext_buf)?))
+}
+
+pub fn read_original_keychain_groups(app_dir: &Path, new_team_id: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = std::process::Command::new("codesign")
+            .args(["-d", "--entitlements", "-", "--xml"])
+            .arg(app_dir)
+            .output()
+        {
+            if let Ok(val) = Value::from_reader_xml(std::io::Cursor::new(&output.stdout)) {
+                if let Some(arr) = val
+                    .as_dictionary()
+                    .and_then(|d| d.get("keychain-access-groups"))
+                    .and_then(|v| v.as_array())
+                {
+                    for item in arr {
+                        if let Some(s) = item.as_string() {
+                            if let Some((_, suffix)) = s.split_once('.') {
+                                if suffix != "*" {
+                                    out.push(format!("{}.{}", new_team_id, suffix));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app_dir, new_team_id);
+    }
+    out
+}
+
+/// Validates compatibility between selected certificate & provisioning profile before signing.
+pub fn validate_signing_pair(cert: Option<&VaultCertificate>, profile: &VaultProfile) -> Result<()> {
+    if !profile.expires_at.is_empty() && profile.days_left < 0 {
+        return Err(anyhow!(
+            "Provisioning profile '{}' expired {} day(s) ago. Renew or import a fresh profile.",
+            profile.name,
+            -profile.days_left
+        ));
+    }
+    if profile.profile_type == "App Store" {
+        return Err(anyhow!(
+            "Profile '{}' is an App Store Distribution profile — iOS blocks sideloading with App Store profiles. Use an Ad Hoc or Development profile instead.",
+            profile.name
+        ));
+    }
+    if let Some(c) = cert {
+        if !c.expires_at.is_empty() && c.days_left < 0 {
+            return Err(anyhow!(
+                "Signing certificate '{}' expired {} day(s) ago.",
+                c.common_name,
+                -c.days_left
+            ));
+        }
+        if !c.team_id.is_empty() && !profile.team_id.is_empty() && c.team_id != profile.team_id {
+            return Err(anyhow!(
+                "Team ID mismatch: Certificate '{}' belongs to team {}, but Profile '{}' belongs to team {}.",
+                c.common_name,
+                c.team_id,
+                profile.name,
+                profile.team_id
+            ));
+        }
+        if profile.profile_type == "Development" && c.cert_type == "Distribution" {
+            return Err(anyhow!(
+                "Certificate/Profile mismatch: Development profile '{}' requires an Apple Development certificate (selected: Distribution).",
+                profile.name
+            ));
+        }
+        if (profile.profile_type == "Ad Hoc" || profile.profile_type == "Enterprise")
+            && c.cert_type == "Development"
+        {
+            return Err(anyhow!(
+                "Certificate/Profile mismatch: {} profile '{}' requires an Apple Distribution certificate (selected: Development).",
+                profile.profile_type,
+                profile.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Signs an unpacked `.app` bundle (deepest-first: dylibs -> frameworks -> plugins -> main app).
+pub fn sign_app_bundle(
+    app_dir: &Path,
+    options: &SigningOptions,
+    cert: Option<&VaultCertificate>,
+    profile: Option<&VaultProfile>,
+    pre_read_keychain_groups: &[String],
+    log: &dyn Fn(&str),
+) -> Result<()> {
+    if options.signing_mode == SigningMode::NormalInstall {
+        log("Normal Install mode — preserving existing code signature.");
+        return Ok(());
+    }
+
+    // Collect nested binaries & plugins
+    let mut nested_targets: Vec<PathBuf> = Vec::new();
+    let mut plugins: Vec<PathBuf> = Vec::new();
+
+    for entry in WalkDir::new(app_dir).into_iter().flatten() {
+        let p = entry.path();
+        if p == app_dir {
+            continue;
+        }
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if p.is_file() && ext == "dylib" {
+            nested_targets.push(p.to_path_buf());
+        } else if p.is_dir() && ext == "framework" {
+            nested_targets.push(p.to_path_buf());
+        } else if p.is_dir() && ext == "appex" {
+            plugins.push(p.to_path_buf());
+        }
+    }
+    // Deepest first
+    nested_targets.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+    plugins.sort();
+
+    if options.signing_mode == SigningMode::AdHocSign {
+        log(&format!(
+            "Ad-hoc signing {} nested items, {} plugins, and main app...",
+            nested_targets.len(),
+            plugins.len()
+        ));
+        let signer = UnifiedSigner::new(SigningSettings::default());
+        for t in &nested_targets {
+            if let Err(e) = signer.sign_path_in_place(t) {
+                if !options.ignore_preflight_errors {
+                    return Err(anyhow!("Ad-hoc sign failed on {:?}: {}", t, e));
+                }
+                log(&format!("Warning (ignored): {:?}", e));
+            }
+        }
+        for pl in &plugins {
+            signer
+                .sign_path_in_place(pl)
+                .map_err(|e| anyhow!("Ad-hoc sign failed on plugin {:?}: {}", pl, e))?;
+        }
+        signer
+            .sign_path_in_place(app_dir)
+            .map_err(|e| anyhow!("Ad-hoc sign failed on main app: {}", e))?;
+        log("Ad-hoc signing completed.");
+        return Ok(());
+    }
+
+    // Certificate Sign / Export IPA mode
+    let profile = profile.ok_or_else(|| anyhow!("Provisioning profile is required for Certificate signing"))?;
+    let profile_path = Path::new(&profile.file_path);
+    if !profile_path.exists() {
+        return Err(anyhow!("Provisioning profile file missing: {}", profile.file_path));
+    }
+
+    // Strict preflight validation (expiry, App Store profile, Team ID & Cert/Profile type match)
+    validate_signing_pair(cert, profile)?;
+
+    // Embed provisioning profile in main app and all kept plugins
+    fs::copy(profile_path, app_dir.join("embedded.mobileprovision"))?;
+    for pl in &plugins {
+        let cs = pl.join("_CodeSignature");
+        if cs.exists() {
+            let _ = fs::remove_dir_all(&cs);
+        }
+        fs::copy(profile_path, pl.join("embedded.mobileprovision"))?;
+    }
+
+    let (main_ent_xml, ext_ent_xml) = build_entitlements_xml(
+        app_dir,
+        profile,
+        options.fix_keychain_groups,
+        pre_read_keychain_groups,
+    )?;
+
+    // Check if user selected a macOS Keychain identity
+    if let Some(kc_id) = options.keychain_identity.as_ref().filter(|s| !s.is_empty()) {
+        return sign_with_macos_codesign(
+            app_dir,
+            kc_id,
+            &nested_targets,
+            &plugins,
+            &main_ent_xml,
+            &ext_ent_xml,
+            options.ignore_preflight_errors,
+            log,
+        );
+    }
+
+    let cert = cert.ok_or_else(|| anyhow!("Signing certificate (.p12 or Keychain identity) is required"))?;
+    if cert.source == "keychain" {
+        return sign_with_macos_codesign(
+            app_dir,
+            &cert.sha1,
+            &nested_targets,
+            &plugins,
+            &main_ent_xml,
+            &ext_ent_xml,
+            options.ignore_preflight_errors,
+            log,
+        );
+    }
+
+    // Pure-Rust cross-platform signing with `apple-codesign` (works on BOTH macOS & Windows!)
+    log(&format!(
+        "Signing with pure-Rust apple-codesign using {} ({} nested, {} plugins)...",
+        cert.common_name,
+        nested_targets.len(),
+        plugins.len()
+    ));
+
+    let p12_bytes =
+        fs::read(&cert.p12_path).with_context(|| format!("Cannot read .p12 file: {}", cert.p12_path))?;
+    let (x509_cert, private_key) = parse_pfx_data(&p12_bytes, &cert.password)
+        .map_err(|e| anyhow!("Failed unlocking .p12 certificate: {}", e))?;
+
+    // Sign nested frameworks & dylibs
+    let mut base_settings = SigningSettings::default();
+    base_settings.set_signing_key(&private_key, x509_cert.clone());
+    base_settings.chain_apple_certificates();
+    let nested_signer = UnifiedSigner::new(base_settings);
+
+    for t in &nested_targets {
+        if let Err(e) = nested_signer.sign_path_in_place(t) {
+            if !options.ignore_preflight_errors {
+                return Err(anyhow!("Signing failed on {:?}: {}", t.file_name().unwrap_or_default(), e));
+            }
+            log(&format!("Warning (ignored pre-flight error on {:?}): {}", t.file_name().unwrap_or_default(), e));
+        }
+    }
+
+    // Sign kept .appex plugins with extension entitlements
+    if !plugins.is_empty() {
+        let mut ext_settings = SigningSettings::default();
+        ext_settings.set_signing_key(&private_key, x509_cert.clone());
+        ext_settings.chain_apple_certificates();
+        ext_settings
+            .set_entitlements_xml(SettingsScope::Main, &ext_ent_xml)
+            .map_err(|e| anyhow!("Invalid extension entitlements XML: {}", e))?;
+        let ext_signer = UnifiedSigner::new(ext_settings);
+        for pl in &plugins {
+            log(&format!("Signing plugin: {:?}", pl.file_name().unwrap_or_default()));
+            ext_signer
+                .sign_path_in_place(pl)
+                .map_err(|e| anyhow!("Signing failed on plugin {:?}: {}", pl, e))?;
+        }
+    }
+
+    // Sign main .app bundle with full profile entitlements (Push, App Groups, Communication, Keychain)
+    log("Signing main app bundle with profile entitlements...");
+    let mut main_settings = SigningSettings::default();
+    main_settings.set_signing_key(&private_key, x509_cert);
+    main_settings.chain_apple_certificates();
+    main_settings
+        .set_entitlements_xml(SettingsScope::Main, &main_ent_xml)
+        .map_err(|e| anyhow!("Invalid main entitlements XML: {}", e))?;
+    let main_signer = UnifiedSigner::new(main_settings);
+    main_signer
+        .sign_path_in_place(app_dir)
+        .map_err(|e| anyhow!("Main app signing failed: {}", e))?;
+
+    log("Code signature applied successfully!");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_with_macos_codesign(
+    app_dir: &Path,
+    identity: &str,
+    nested_targets: &[PathBuf],
+    plugins: &[PathBuf],
+    main_ent_xml: &str,
+    ext_ent_xml: &str,
+    ignore_errors: bool,
+    log: &dyn Fn(&str),
+) -> Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app_dir, identity, nested_targets, plugins, main_ent_xml, ext_ent_xml, ignore_errors, log);
+        Err(anyhow!("macOS Keychain signing is only available on macOS — please select a .p12 certificate on Windows."))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        let tmp = tempfile::tempdir()?;
+        let main_ent_path = tmp.path().join("ent_main.plist");
+        let ext_ent_path = tmp.path().join("ent_ext.plist");
+        fs::write(&main_ent_path, main_ent_xml)?;
+        fs::write(&ext_ent_path, ext_ent_xml)?;
+
+        log(&format!(
+            "Signing via macOS Keychain ({}) — {} nested, {} plugins...",
+            identity,
+            nested_targets.len(),
+            plugins.len()
+        ));
+
+        for t in nested_targets {
+            let out = Command::new("codesign")
+                .args(["-f", "-s", identity, "--generate-entitlement-der"])
+                .arg(t)
+                .output()?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                if !ignore_errors {
+                    return Err(anyhow!("codesign failed on {:?}: {}", t.file_name().unwrap_or_default(), err));
+                }
+                log(&format!("Warning (ignored): {}", err.trim()));
+            }
+        }
+
+        for pl in plugins {
+            log(&format!("Signing plugin: {:?}", pl.file_name().unwrap_or_default()));
+            let out = Command::new("codesign")
+                .args(["-f", "-s", identity, "--entitlements"])
+                .arg(&ext_ent_path)
+                .arg("--generate-entitlement-der")
+                .arg(pl)
+                .output()?;
+            if !out.status.success() {
+                return Err(anyhow!(
+                    "codesign failed on plugin {:?}: {}",
+                    pl.file_name().unwrap_or_default(),
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+        }
+
+        log("Signing main app bundle & verifying signature...");
+        let out = Command::new("codesign")
+            .args(["-f", "-s", identity, "--entitlements"])
+            .arg(&main_ent_path)
+            .arg("--generate-entitlement-der")
+            .arg(app_dir)
+            .output()?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "codesign failed on main app: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+
+        let verify = Command::new("codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(app_dir)
+            .output()?;
+        if !verify.status.success() && !ignore_errors {
+            return Err(anyhow!(
+                "codesign verify failed: {}",
+                String::from_utf8_lossy(&verify.stderr)
+            ));
+        }
+        log("macOS codesign verification passed!");
+        Ok(())
+    }
+}
+
+fn get_str(dict: &Dictionary, key: &str) -> Option<String> {
+    dict.get(key).and_then(|v| v.as_string()).map(|s| s.to_string())
+}

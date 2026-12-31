@@ -1,0 +1,711 @@
+import React, { useEffect, useState } from "react";
+import {
+  CheckCircle2,
+  Cloud,
+  FileKey2,
+  KeyRound,
+  Loader2,
+  Plus,
+  RefreshCw,
+  Shield,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
+import { TonalCheckbox, TonalPasswordInput, TonalSelect } from "../components/FormControls";
+import { api, pickFiles } from "../lib/api";
+import { useI18n } from "../lib/i18n";
+import type {
+  AscCertificate,
+  AscConfig,
+  AscDevice,
+  DeviceInfo,
+  VaultCertificate,
+  VaultProfile,
+} from "../types";
+
+interface VaultPageProps {
+  certificates: VaultCertificate[];
+  profiles: VaultProfile[];
+  ascConfig: AscConfig | null;
+  connectedDevices: DeviceInfo[];
+  onRefreshVault: () => Promise<void>;
+  onNotify: (msg: string, type?: "success" | "error") => void;
+}
+
+export const VaultPage: React.FC<VaultPageProps> = ({
+  certificates,
+  profiles,
+  ascConfig,
+  connectedDevices,
+  onRefreshVault,
+  onNotify,
+}) => {
+  const { lang, t } = useI18n();
+
+  // Import P12 state
+  const [p12Path, setP12Path] = useState("");
+  const [p12Password, setP12Password] = useState("");
+  const [importingCert, setImportingCert] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  // App Store Connect API (.p8) state
+  const [issuerId, setIssuerId] = useState(ascConfig?.issuerId ?? "");
+  const [keyId, setKeyId] = useState(ascConfig?.keyId ?? "");
+  const [p8Path, setP8Path] = useState(ascConfig?.privateKeyPath ?? "");
+
+  useEffect(() => {
+    if (ascConfig) {
+      setIssuerId((prev) => prev || ascConfig.issuerId);
+      setKeyId((prev) => prev || ascConfig.keyId);
+      setP8Path((prev) => prev || ascConfig.privateKeyPath);
+    }
+  }, [ascConfig]);
+  const [ascDevices, setAscDevices] = useState<AscDevice[]>([]);
+  const [ascCerts, setAscCerts] = useState<AscCertificate[]>([]);
+  const [loadingAsc, setLoadingAsc] = useState(false);
+
+  // Push Profile creator form
+  const [newAppName, setNewAppName] = useState("ThreadsPulse");
+  const [newBundleId, setNewBundleId] = useState("com.nqt.threads");
+  const [newAppGroup, setNewAppGroup] = useState("group.com.nqt.threads");
+  const [selectedAscCertId, setSelectedAscCertId] = useState("");
+  const [selectedAscDeviceIds, setSelectedAscDeviceIds] = useState<string[]>([]);
+  const [enablePush, setEnablePush] = useState(true);
+  const [enableComm, setEnableComm] = useState(true);
+  const [enableTimeSensitive, setEnableTimeSensitive] = useState(true);
+  const [creatingProfile, setCreatingProfile] = useState(false);
+
+  const handlePickP12 = async () => {
+    const files = await pickFiles({
+      title: t("choose_p12"),
+      filters: [{ name: "PKCS#12 Certificate", extensions: ["p12", "pfx"] }],
+    });
+    if (files[0]) setP12Path(files[0]);
+  };
+
+  const handleImportP12 = async () => {
+    if (!p12Path) return;
+    setImportingCert(true);
+    try {
+      await api.importCertificate(p12Path, p12Password);
+      setP12Path("");
+      setP12Password("");
+      await onRefreshVault();
+      onNotify(
+        lang === "vi" ? "Đã nhập chứng chỉ .p12 vào kho!" : "Certificate imported into Vault!",
+        "success"
+      );
+    } catch (e: unknown) {
+      onNotify(String(e), "error");
+    } finally {
+      setImportingCert(false);
+    }
+  };
+
+  const handleImportProfile = async () => {
+    const files = await pickFiles({
+      title: t("import_profile"),
+      multiple: true,
+      filters: [{ name: "Provisioning Profile", extensions: ["mobileprovision"] }],
+    });
+    if (files.length === 0) return;
+    try {
+      for (const f of files) {
+        await api.importProfile(f);
+      }
+      await onRefreshVault();
+      onNotify(
+        lang === "vi"
+          ? `Đã nhập ${files.length} hồ sơ cấp phép!`
+          : `Imported ${files.length} provisioning profile(s)!`,
+        "success"
+      );
+    } catch (e: unknown) {
+      onNotify(String(e), "error");
+    }
+  };
+
+  const handlePickP8 = async () => {
+    const files = await pickFiles({
+      title: t("asc_select_p8"),
+      filters: [{ name: "Apple API Key", extensions: ["p8"] }],
+    });
+    if (files[0]) setP8Path(files[0]);
+  };
+
+  const handleSaveAndSyncAsc = async () => {
+    if (!issuerId.trim() || !keyId.trim() || !p8Path.trim()) {
+      onNotify(
+        lang === "vi"
+          ? "Vui lòng nhập Issuer ID, Key ID và chọn tệp khóa .p8."
+          : "Fill Issuer ID, Key ID, and select your .p8 private key file.",
+        "error"
+      );
+      return;
+    }
+    setLoadingAsc(true);
+    try {
+      await api.saveAscConfig(issuerId.trim(), keyId.trim(), p8Path.trim());
+      const [devs, certs] = await Promise.all([
+        api.ascListDevices(),
+        api.ascListCertificates(),
+      ]);
+      setAscDevices(devs);
+      setAscCerts(certs);
+      setSelectedAscDeviceIds(devs.filter((d) => d.status === "ENABLED").map((d) => d.id));
+      const dist = certs.find((c) => c.certificateType.includes("DISTRIBUTION")) ?? certs[0];
+      if (dist) setSelectedAscCertId(dist.id);
+      await onRefreshVault();
+      onNotify(
+        lang === "vi"
+          ? `Đã đồng bộ Apple! Tìm thấy ${devs.length} thiết bị & ${certs.length} chứng chỉ.`
+          : `Connected to Apple! Found ${devs.length} devices & ${certs.length} certs.`,
+        "success"
+      );
+    } catch (e: unknown) {
+      onNotify(String(e), "error");
+    } finally {
+      setLoadingAsc(false);
+    }
+  };
+
+  const handleRegisterConnectedDevice = async (dev: DeviceInfo) => {
+    setLoadingAsc(true);
+    try {
+      await api.ascRegisterDevice(dev.name, dev.udid);
+      const devs = await api.ascListDevices();
+      setAscDevices(devs);
+      setSelectedAscDeviceIds(devs.filter((d) => d.status === "ENABLED").map((d) => d.id));
+      onNotify(
+        lang === "vi"
+          ? `Đã đăng ký ${dev.name} lên Apple Developer!`
+          : `Registered ${dev.name} (${dev.udid}) on Apple Developer!`,
+        "success"
+      );
+    } catch (e: unknown) {
+      onNotify(String(e), "error");
+    } finally {
+      setLoadingAsc(false);
+    }
+  };
+
+  const handleCreatePushProfile = async () => {
+    if (!newBundleId.trim() || !selectedAscCertId || selectedAscDeviceIds.length === 0) {
+      onNotify(
+        lang === "vi"
+          ? "Hãy đồng bộ Apple API, chọn chứng chỉ Distribution và ít nhất 1 thiết bị."
+          : "Sync Apple API first, pick a Distribution cert and at least 1 device.",
+        "error"
+      );
+      return;
+    }
+    setCreatingProfile(true);
+    try {
+      const prof = await api.ascCreatePushProfile({
+        appName: newAppName.trim() || newBundleId.trim(),
+        bundleId: newBundleId.trim(),
+        appGroupId: newAppGroup.trim(),
+        certificateId: selectedAscCertId,
+        deviceIds: selectedAscDeviceIds,
+        enablePush,
+        enableCommunication: enableComm,
+        enableTimeSensitive,
+      });
+      await onRefreshVault();
+      onNotify(
+        lang === "vi"
+          ? `Đã tạo & nhập Push Profile "${prof.name}"!`
+          : `Created & imported Push Profile "${prof.name}"!`,
+        "success"
+      );
+    } catch (e: unknown) {
+      onNotify(String(e), "error");
+    } finally {
+      setCreatingProfile(false);
+    }
+  };
+
+  return (
+    <div className="h-full overflow-y-auto px-3.5 pb-3">
+      <div className="rounded-[18px] bg-[#11141c] p-5 min-h-full">
+        <div className="max-w-6xl mx-auto space-y-5">
+          {/* Header */}
+          <div>
+            <h1 className="text-base font-bold text-white flex items-center gap-2">
+              <ShieldCheck className="w-4.5 h-4.5 text-emerald-400" />
+              {t("vault_title")}
+            </h1>
+            <p className="text-xs text-slate-400 mt-0.5">{t("vault_desc")}</p>
+          </div>
+
+          {/* SECTION 1: SIGNING CERTIFICATES TABLE */}
+          <div className="rounded-2xl bg-[#181c27] p-4 space-y-3.5">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-indigo-400" />
+                {t("certs_section")} ({certificates.length})
+              </h2>
+
+              {/* Inline Compact Borderless .p12 Import Bar */}
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  onClick={handlePickP12}
+                  className="px-3 py-1.5 rounded-lg bg-[#202534] hover:bg-[#272d40] text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FileKey2 className="w-3.5 h-3.5 text-indigo-400" />
+                  {p12Path ? p12Path.split(/[\\/]/).pop() : t("choose_p12")}
+                </button>
+                <TonalPasswordInput
+                  value={p12Password}
+                  onChange={setP12Password}
+                  placeholder={t("p12_pass_ph")}
+                  className="w-48"
+                  inputClassName="py-1.5 rounded-lg"
+                />
+                <button
+                  onClick={handleImportP12}
+                  disabled={!p12Path || importingCert}
+                  className="px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  {importingCert ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Plus className="w-3.5 h-3.5" />
+                  )}
+                  {t("import_p12")}
+                </button>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-[#11141c] overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400 bg-white/[0.025]">
+                      <th className="py-2.5 pl-4 pr-3">{t("col_cert_name")}</th>
+                      <th className="py-2.5 px-3">{t("type")}</th>
+                      <th className="py-2.5 px-3">{t("source")}</th>
+                      <th className="py-2.5 px-3">{t("col_team")}</th>
+                      <th className="py-2.5 px-3">{t("col_validity")}</th>
+                      <th className="py-2.5 px-3">{t("col_sha1")}</th>
+                      <th className="py-2.5 pl-3 pr-4 text-right w-16">{t("actions")}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {certificates.map((c) => (
+                      <tr
+                        key={c.id}
+                        className="odd:bg-white/[0.015] hover:bg-white/[0.045] transition-colors"
+                      >
+                        <td className="py-2.5 pl-4 pr-3 text-xs font-semibold text-white">
+                          {c.commonName}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
+                              c.certType === "Distribution"
+                                ? "bg-emerald-500/15 text-emerald-300"
+                                : "bg-amber-500/15 text-amber-300"
+                            }`}
+                          >
+                            {c.certType}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <span className="px-2 py-0.5 rounded-full bg-white/[0.06] text-slate-300 text-[10.5px] font-medium">
+                            {c.source === "keychain" ? "macOS Keychain" : ".p12 Vault"}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-[11px] font-mono text-indigo-300">
+                          {c.teamId || "—"}
+                        </td>
+                        <td className="py-2.5 px-3 text-xs text-slate-300">
+                          {c.expiresAt && c.daysLeft < 0 ? (
+                            <span className="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 text-[10.5px] font-semibold">
+                              {lang === "vi" ? "Đã hết hạn" : "Expired"}
+                            </span>
+                          ) : c.daysLeft > 0 ? (
+                            `${c.daysLeft} ${t("days_left")}`
+                          ) : (
+                            t("check_validity")
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-[11px] font-mono text-slate-400">
+                          {c.sha1.slice(0, 12)}
+                        </td>
+                        <td className="py-2.5 pl-3 pr-4 text-right">
+                          {c.source === "p12" &&
+                            (confirmDeleteId === `cert:${c.id}` ? (
+                              <button
+                                onClick={async () => {
+                                  setConfirmDeleteId(null);
+                                  await api.removeCertificate(c.id);
+                                  await onRefreshVault();
+                                }}
+                                className="px-2 py-1 rounded-lg bg-rose-500/25 hover:bg-rose-500/35 text-rose-200 text-[10.5px] font-bold cursor-pointer"
+                              >
+                                {t("delete")}?
+                              </button>
+                            ) : (
+                              <button
+                                onClick={() => {
+                                  setConfirmDeleteId(`cert:${c.id}`);
+                                  setTimeout(
+                                    () =>
+                                      setConfirmDeleteId((cur) =>
+                                        cur === `cert:${c.id}` ? null : cur
+                                      ),
+                                    3000
+                                  );
+                                }}
+                                className="p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
+                                title={t("delete")}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            ))}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          {/* SECTION 2: PROVISIONING PROFILES TABLE */}
+          <div className="rounded-2xl bg-[#181c27] p-4 space-y-3.5">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
+                <Shield className="w-4 h-4 text-sky-400" />
+                {t("profiles_section")} ({profiles.length})
+              </h2>
+              <button
+                onClick={handleImportProfile}
+                className="px-3 py-1.5 rounded-lg bg-sky-500/18 hover:bg-sky-500/28 text-sky-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {t("import_profile")}
+              </button>
+            </div>
+
+            {profiles.length === 0 ? (
+              <div className="p-6 rounded-xl bg-[#11141c] text-center text-xs text-slate-400">
+                {t("no_profiles")}
+              </div>
+            ) : (
+              <div className="rounded-xl bg-[#11141c] overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400 bg-white/[0.025]">
+                        <th className="py-2.5 pl-4 pr-3">{t("col_profile_name")}</th>
+                        <th className="py-2.5 px-3">{t("col_app_id")}</th>
+                        <th className="py-2.5 px-3">{t("type")}</th>
+                        <th className="py-2.5 px-3">{t("col_push")}</th>
+                        <th className="py-2.5 px-3">{t("col_groups")}</th>
+                        <th className="py-2.5 px-3">{t("col_sender_photo")}</th>
+                        <th className="py-2.5 px-3">{t("col_devices_exp")}</th>
+                        <th className="py-2.5 pl-3 pr-4 text-right w-14">{t("actions")}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {profiles.map((p) => (
+                        <tr
+                          key={p.id}
+                          className="odd:bg-white/[0.015] hover:bg-white/[0.045] transition-colors"
+                        >
+                          <td className="py-3 pl-4 pr-3 text-xs font-semibold text-white">
+                            {p.name}
+                          </td>
+                          <td className="py-3 px-3 text-[11px] font-mono text-slate-300">
+                            {p.appId}
+                          </td>
+                          <td className="py-3 px-3">
+                            <span className="px-2 py-0.5 rounded-full bg-indigo-500/18 text-indigo-300 text-[10.5px] font-semibold">
+                              {p.profileType}
+                            </span>
+                          </td>
+                          <td className="py-3 px-3">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
+                                p.apsEnvironment === "production"
+                                  ? "bg-emerald-500/15 text-emerald-300"
+                                  : "bg-amber-500/15 text-amber-300"
+                              }`}
+                            >
+                              {p.apsEnvironment ?? t("none")}
+                            </span>
+                          </td>
+                          <td className="py-3 px-3">
+                            <span
+                              title={p.appGroups.join(", ")}
+                              className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
+                                p.appGroups.length > 0
+                                  ? "bg-emerald-500/15 text-emerald-300"
+                                  : "bg-white/[0.06] text-slate-400"
+                              }`}
+                            >
+                              {p.appGroups.length > 0 ? `${p.appGroups.length} ✓` : "0"}
+                            </span>
+                          </td>
+                          <td className="py-3 px-3">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
+                                p.communicationNotifications
+                                  ? "bg-emerald-500/15 text-emerald-300"
+                                  : "bg-white/[0.06] text-slate-400"
+                              }`}
+                            >
+                              {p.communicationNotifications ? `${t("yes")} ✓` : t("no")}
+                            </span>
+                          </td>
+                          <td className="py-3 px-3 text-xs text-slate-300 whitespace-nowrap">
+                            {p.expiresAt && p.daysLeft < 0 ? (
+                              <span className="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 text-[10.5px] font-semibold">
+                                {lang === "vi" ? "Đã hết hạn" : "Expired"}
+                              </span>
+                            ) : (
+                              <>
+                                {p.provisionedDevices.length} {t("devices_word")} · {p.daysLeft}{" "}
+                                {t("days_left")}
+                              </>
+                            )}
+                          </td>
+                          <td className="py-3 pl-3 pr-4 text-right">
+                            {confirmDeleteId === `prof:${p.id}` ? (
+                              <button
+                                onClick={async () => {
+                                  setConfirmDeleteId(null);
+                                  await api.removeProfile(p.id);
+                                  await onRefreshVault();
+                                }}
+                                className="px-2 py-1 rounded-lg bg-rose-500/25 hover:bg-rose-500/35 text-rose-200 text-[10.5px] font-bold cursor-pointer"
+                              >
+                                {t("delete")}?
+                              </button>
+                            ) : (
+                              <button
+                                onClick={() => {
+                                  setConfirmDeleteId(`prof:${p.id}`);
+                                  setTimeout(
+                                    () =>
+                                      setConfirmDeleteId((cur) =>
+                                        cur === `prof:${p.id}` ? null : cur
+                                      ),
+                                    3000
+                                  );
+                                }}
+                                className="p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
+                                title={t("delete")}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* SECTION 3: 1-CLICK APP STORE CONNECT API (.p8) PROFILE CREATOR */}
+          <div className="p-5 rounded-2xl bg-gradient-to-br from-[#191d30] to-[#161a26] space-y-4">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div>
+                <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                  <Cloud className="w-4 h-4 text-indigo-400" />
+                  {t("asc_title")}
+                </h2>
+                <p className="text-[11.5px] text-slate-400 mt-0.5">{t("asc_desc")}</p>
+              </div>
+              {ascConfig && (
+                <span className="px-3 py-1 rounded-full bg-emerald-500/15 text-emerald-300 text-[11px] font-semibold flex items-center gap-1.5">
+                  <CheckCircle2 className="w-3.5 h-3.5" /> {t("asc_configured")}
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-3 gap-3">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">{t("asc_issuer")}</label>
+                <input
+                  type="text"
+                  value={issuerId}
+                  onChange={(e) => setIssuerId(e.target.value)}
+                  placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                  className="w-full px-3 py-2 rounded-xl bg-[#0b0d12]/70 text-xs text-white font-mono placeholder:text-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">{t("asc_key_id")}</label>
+                <input
+                  type="text"
+                  value={keyId}
+                  onChange={(e) => setKeyId(e.target.value)}
+                  placeholder="ABC1234567"
+                  className="w-full px-3 py-2 rounded-xl bg-[#0b0d12]/70 text-xs text-white font-mono placeholder:text-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">{t("asc_p8_label")}</label>
+                <div className="flex gap-2">
+                  <button
+                    onClick={handlePickP8}
+                    className="flex-1 px-3 py-2 rounded-xl bg-[#0b0d12]/70 hover:bg-[#202534] text-xs text-slate-300 truncate text-left cursor-pointer"
+                  >
+                    {p8Path ? p8Path.split(/[\\/]/).pop() : t("asc_select_p8")}
+                  </button>
+                  <button
+                    onClick={handleSaveAndSyncAsc}
+                    disabled={loadingAsc}
+                    className="px-3.5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    {loadingAsc ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    {t("asc_sync")}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Unregistered connected devices quick-add */}
+            {ascDevices.length > 0 &&
+              connectedDevices.some(
+                (cd) => !ascDevices.some((ad) => ad.udid.toLowerCase() === cd.udid.toLowerCase())
+              ) && (
+                <div className="p-3 rounded-xl bg-amber-500/12 flex items-center justify-between gap-3 flex-wrap">
+                  <span className="text-xs text-amber-200">{t("asc_unregistered")}</span>
+                  <div className="flex gap-2 flex-wrap">
+                    {connectedDevices
+                      .filter(
+                        (cd) =>
+                          !ascDevices.some((ad) => ad.udid.toLowerCase() === cd.udid.toLowerCase())
+                      )
+                      .map((cd) => (
+                        <button
+                          key={cd.udid}
+                          onClick={() => handleRegisterConnectedDevice(cd)}
+                          className="px-2.5 py-1 rounded-lg bg-amber-500/22 hover:bg-amber-500/32 text-amber-100 text-xs font-semibold cursor-pointer"
+                        >
+                          + {t("asc_register")} {cd.name}
+                        </button>
+                      ))}
+                  </div>
+                </div>
+              )}
+
+            {/* Profile generator fields */}
+            {ascCerts.length > 0 && (
+              <div className="pt-3 space-y-3">
+                <div className="grid grid-cols-4 gap-3">
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      {t("asc_app_label")}
+                    </label>
+                    <input
+                      type="text"
+                      value={newAppName}
+                      onChange={(e) => setNewAppName(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-[#0b0d12]/70 text-xs text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      {t("asc_bundle_id")}
+                    </label>
+                    <input
+                      type="text"
+                      value={newBundleId}
+                      onChange={(e) => {
+                        setNewBundleId(e.target.value);
+                        setNewAppGroup(`group.${e.target.value}`);
+                      }}
+                      className="w-full px-3 py-2 rounded-xl bg-[#0b0d12]/70 text-xs text-white font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      {t("asc_app_group")}
+                    </label>
+                    <input
+                      type="text"
+                      value={newAppGroup}
+                      onChange={(e) => setNewAppGroup(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-[#0b0d12]/70 text-xs text-white font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      {t("asc_cert")}
+                    </label>
+                    <TonalSelect
+                      value={selectedAscCertId}
+                      onChange={setSelectedAscCertId}
+                      align="right"
+                      triggerClassName="bg-[#0b0d12]/70 hover:bg-[#202534]"
+                      options={ascCerts.map((c) => ({
+                        value: c.id,
+                        label: c.displayName || c.name,
+                        badge: c.certificateType.includes("DISTRIBUTION") ? "Dist" : "Dev",
+                        badgeTone: c.certificateType.includes("DISTRIBUTION")
+                          ? "emerald"
+                          : "amber",
+                      }))}
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between flex-wrap gap-3">
+                  <div className="flex items-center gap-4 text-xs text-slate-200 flex-wrap">
+                    <TonalCheckbox
+                      checked={enablePush}
+                      onChange={setEnablePush}
+                      label="Push Notifications"
+                      tone="emerald"
+                    />
+                    <TonalCheckbox
+                      checked={enableComm}
+                      onChange={setEnableComm}
+                      label={`Communication (${t("badge_photos")})`}
+                      tone="emerald"
+                    />
+                    <TonalCheckbox
+                      checked={enableTimeSensitive}
+                      onChange={setEnableTimeSensitive}
+                      label="Time-Sensitive"
+                      tone="emerald"
+                    />
+                    <span className="text-[11px] text-slate-400">
+                      ({selectedAscDeviceIds.length} {t("asc_selected_devs")})
+                    </span>
+                  </div>
+
+                  <button
+                    onClick={handleCreatePushProfile}
+                    disabled={creatingProfile}
+                    className="px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-500 to-sky-500 hover:brightness-110 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {creatingProfile ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    {t("asc_generate")}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

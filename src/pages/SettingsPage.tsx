@@ -6,13 +6,16 @@ import {
   HardDrive,
   Key,
   Languages,
+  Loader2,
   Plus,
+  RefreshCw,
   Settings,
   Trash2,
 } from "lucide-react";
 import { TonalPasswordInput, TonalSwitch } from "../components/FormControls";
 import { api, formatBytes, pickFiles } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import type { AppUpdaterState } from "../lib/updater";
 import type { AppPreset, PlatformInfo } from "../types";
 
 interface SettingsPageProps {
@@ -20,6 +23,8 @@ interface SettingsPageProps {
   githubToken: string | null;
   autoCleanupAfterInstall: boolean;
   platformInfo: PlatformInfo | null;
+  updater: AppUpdaterState;
+  isRunning: boolean;
   onRefreshAll: () => Promise<void>;
   onNotify: (msg: string, type?: "success" | "error") => void;
 }
@@ -29,6 +34,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   githubToken,
   autoCleanupAfterInstall,
   platformInfo,
+  updater,
+  isRunning,
   onRefreshAll,
   onNotify,
 }) => {
@@ -166,6 +173,79 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               >
                 English (EN)
               </button>
+            </div>
+          </div>
+
+          {/* In-app Updates */}
+          <div className="p-4 rounded-2xl bg-[#181c27] space-y-3">
+            <div className="flex items-center justify-between gap-4 flex-wrap">
+              <div>
+                <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
+                  <RefreshCw className="w-4 h-4 text-emerald-400" />
+                  {lang === "vi" ? "Cập nhật ứng dụng" : "App Updates"}
+                  {updater.currentVersion && (
+                    <span className="px-2 py-0.5 rounded-md bg-white/[0.06] text-slate-300 font-mono normal-case tracking-normal">
+                      v{updater.currentVersion}
+                    </span>
+                  )}
+                </h2>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  {lang === "vi"
+                    ? "Tự kiểm tra & tải ngầm bản mới từ GitHub Releases (có xác thực chữ ký). Không tự khởi động lại khi đang ký/cài."
+                    : "Silently checks and downloads signed updates from GitHub Releases. Never restarts during a signing/install job."}
+                </p>
+              </div>
+              <TonalSwitch checked={updater.autoUpdate} onChange={updater.setAutoUpdate} tone="emerald" />
+            </div>
+
+            <div className="p-3 rounded-xl bg-[#11141c] flex items-center justify-between gap-3 flex-wrap text-xs">
+              <div className="text-slate-300">
+                {updater.phase === "checking" && (lang === "vi" ? "Đang kiểm tra..." : "Checking...")}
+                {updater.phase === "downloading" &&
+                  (lang === "vi"
+                    ? `Đang tải ngầm v${updater.newVersion}... ${updater.progress ?? 0}%`
+                    : `Downloading v${updater.newVersion}... ${updater.progress ?? 0}%`)}
+                {updater.phase === "ready" &&
+                  (lang === "vi"
+                    ? `v${updater.newVersion} đã sẵn sàng — khởi động lại để áp dụng.`
+                    : `v${updater.newVersion} is ready — restart to apply.`)}
+                {updater.phase === "installing" && (lang === "vi" ? "Đang cài đặt..." : "Installing...")}
+                {updater.phase === "upToDate" &&
+                  (lang === "vi" ? "Bạn đang dùng bản mới nhất." : "You're on the latest version.")}
+                {updater.phase === "error" && (
+                  <span className="text-rose-300 break-all">{updater.error}</span>
+                )}
+                {updater.phase === "idle" &&
+                  (updater.lastChecked
+                    ? `${lang === "vi" ? "Kiểm tra lần cuối" : "Last checked"}: ${updater.lastChecked.toLocaleTimeString()}`
+                    : lang === "vi"
+                    ? "Chưa kiểm tra."
+                    : "Not checked yet.")}
+              </div>
+
+              {updater.phase === "ready" || updater.phase === "installing" ? (
+                <button
+                  onClick={updater.restartToUpdate}
+                  disabled={isRunning || updater.phase === "installing"}
+                  className="px-3.5 py-1.5 rounded-lg bg-emerald-500/18 hover:bg-emerald-500/28 disabled:opacity-40 text-emerald-200 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  {lang === "vi" ? "Khởi động lại & cập nhật" : "Restart & Update"}
+                </button>
+              ) : (
+                <button
+                  onClick={updater.checkNow}
+                  disabled={updater.phase === "checking" || updater.phase === "downloading"}
+                  className="px-3.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] disabled:opacity-40 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  {updater.phase === "checking" || updater.phase === "downloading" ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  {lang === "vi" ? "Kiểm tra cập nhật" : "Check for updates"}
+                </button>
+              )}
             </div>
           </div>
 

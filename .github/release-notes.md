@@ -5,9 +5,14 @@
 | macOS Apple Silicon | `*_aarch64.dmg` |
 | macOS Intel | `*_x64.dmg` |
 | Windows x64 | `.exe` or `.msi` |
-| Linux x64 | `.deb` for Debian/Ubuntu or `.rpm` for RPM-based distributions |
+| Linux x64 | `.AppImage`, `.deb` for Debian/Ubuntu or `.rpm` for RPM-based distributions |
 
 Linux device connections require `usbmuxd`. macOS builds are ad-hoc signed and have no Apple notarization. Windows installers have no Authenticode signature.
+
+### SignStudio 1.0.1
+
+- New: silent in-app updates. SignStudio checks GitHub Releases in the background, downloads signed updates (verified with the updater public key) and offers a one-click restart. It never restarts during a signing or install job. Toggle it in **Settings → App Updates**.
+- Users on 1.0.0 need to install 1.0.1 manually once; later versions update in-app.
 
 ### SignStudio 1.0
 

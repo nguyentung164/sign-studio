@@ -5,6 +5,7 @@ import {
   Download,
   Loader2,
   Play,
+  RefreshCw,
   Settings,
   Sparkles,
   Terminal,
@@ -13,6 +14,7 @@ import { DeviceDockPicker } from "./components/DeviceDockPicker";
 import { LogDrawer } from "./components/LogDrawer";
 import { api } from "./lib/api";
 import { I18nProvider, useI18n } from "./lib/i18n";
+import { useAppUpdater } from "./lib/updater";
 import { DevicesPage } from "./pages/DevicesPage";
 import { GithubBuilderPage } from "./pages/GithubBuilderPage";
 import { SettingsPage } from "./pages/SettingsPage";
@@ -60,6 +62,8 @@ function SignStudioApp() {
   const [logDrawerOpen, setLogDrawerOpen] = useState(false);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [toast, setToast] = useState<{ msg: string; type: "success" | "error" } | null>(null);
+
+  const updater = useAppUpdater(platformInfo?.os);
 
   const notify = useCallback((msg: string, type: "success" | "error" = "success") => {
     setToast({ msg, type });
@@ -634,6 +638,29 @@ function SignStudioApp() {
 
         {/* Right Controls: VI/EN Switcher + Settings */}
         <div className="flex items-center gap-2 shrink-0">
+          {(updater.phase === "ready" || updater.phase === "installing") && (
+            <button
+              onClick={updater.restartToUpdate}
+              disabled={isRunning || updater.phase === "installing"}
+              title={
+                isRunning
+                  ? lang === "vi"
+                    ? "Đợi tác vụ hiện tại xong rồi khởi động lại"
+                    : "Wait for the current job to finish"
+                  : undefined
+              }
+              className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-50 disabled:cursor-not-allowed text-emerald-200 text-[11px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              {updater.phase === "installing" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              {lang === "vi"
+                ? `v${updater.newVersion} sẵn sàng · Khởi động lại`
+                : `v${updater.newVersion} ready · Restart`}
+            </button>
+          )}
           <div className="inline-flex items-center p-0.5 rounded-lg bg-[#11141c]">
             <button
               onClick={() => setLang("vi")}
@@ -743,6 +770,8 @@ function SignStudioApp() {
             githubToken={db.githubToken}
             autoCleanupAfterInstall={db.autoCleanupAfterInstall}
             platformInfo={platformInfo}
+            updater={updater}
+            isRunning={isRunning}
             onRefreshAll={refreshVault}
             onNotify={notify}
           />

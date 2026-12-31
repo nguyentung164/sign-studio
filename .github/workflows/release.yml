@@ -19,11 +19,11 @@ jobs:
           - name: macOS-Apple-Silicon
             os: macos-15
             target: aarch64-apple-darwin
-            bundles: dmg
+            bundles: app,dmg
           - name: macOS-Intel
             os: macos-15-intel
             target: x86_64-apple-darwin
-            bundles: dmg
+            bundles: app,dmg
           - name: Windows-x64
             os: windows-2025
             target: x86_64-pc-windows-msvc
@@ -31,7 +31,7 @@ jobs:
           - name: Linux-x64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            bundles: deb,rpm
+            bundles: deb,rpm,appimage
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
 
@@ -67,6 +67,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - name: Build installers
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: pnpm tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} -- --locked
 
       - uses: actions/upload-artifact@v4
@@ -79,6 +82,9 @@ jobs:
             src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
             src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
             src-tauri/target/${{ matrix.target }}/release/bundle/rpm/*.rpm
+            src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
+            src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz
+            src-tauri/target/${{ matrix.target }}/release/bundle/**/*.sig
 
   publish:
     name: Publish GitHub release
@@ -118,12 +124,36 @@ jobs:
             installers+=("${matching[0]}")
           done
 
-          for asset in "${installers[@]}"; do
+          # macOS updater archives share the same file name on both architectures
+          updater_assets=()
+          for arch in Apple-Silicon:aarch64 Intel:x64; do
+            matching=(release-assets/SignStudio-macOS-"${arch%:*}"/**/*.app.tar.gz)
+            if [[ ${#matching[@]} != 1 ]]; then
+              echo "Expected one macOS updater archive for ${arch%:*}" >&2
+              exit 1
+            fi
+            dest="$(dirname "${matching[0]}")/SignStudio_${TAG#v}_${arch#*:}.app.tar.gz"
+            mv "${matching[0]}" "$dest"
+            mv "${matching[0]}.sig" "$dest.sig"
+            updater_assets+=("$dest")
+          done
+          appimages=(release-assets/SignStudio-Linux-x64/**/*.AppImage)
+          if [[ ${#appimages[@]} != 1 ]]; then
+            echo "Expected one AppImage" >&2
+            exit 1
+          fi
+          updater_assets+=("${appimages[0]}")
+
+          node .github/scripts/make-latest-json.mjs "$TAG" release-assets release-assets/latest.json
+          cat release-assets/latest.json
+
+          for asset in "${installers[@]}" "${updater_assets[@]}"; do
             (cd "$(dirname "$asset")" && sha256sum "$(basename "$asset")")
           done > release-assets/SHA256SUMS.txt
 
           cp LICENSE release-assets/LICENSE.txt
           cp THIRD-PARTY-NOTICES.md release-assets/THIRD-PARTY-NOTICES.md
+          sigs=(release-assets/**/*.sig)
           gh release create "$TAG" --verify-tag --title "SignStudio $TAG" \
-            --notes-file .github/release-notes.md "${installers[@]}" \
-            release-assets/SHA256SUMS.txt release-assets/LICENSE.txt release-assets/THIRD-PARTY-NOTICES.md
+            --notes-file .github/release-notes.md "${installers[@]}" "${updater_assets[@]}" "${sigs[@]}" \
+            release-assets/latest.json release-assets/SHA256SUMS.txt release-assets/LICENSE.txt release-assets/THIRD-PARTY-NOTICES.md

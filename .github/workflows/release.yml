@@ -72,6 +72,10 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: pnpm tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} -- --locked
 
+      - name: Verify macOS app signatures
+        if: runner.os == 'macOS'
+        run: bash .github/scripts/verify-macos-signatures.sh "src-tauri/target/${{ matrix.target }}/release/bundle"
+
       - uses: actions/upload-artifact@v4
         with:
           name: SignStudio-${{ matrix.name }}

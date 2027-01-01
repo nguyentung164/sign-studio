@@ -15,5 +15,10 @@
         "trafficLightPosition": { "x": 14, "y": 28 }
       }
     ]
+  },
+  "bundle": {
+    "macOS": {
+      "signingIdentity": "-"
+    }
   }
 }

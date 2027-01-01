@@ -9,6 +9,10 @@
 
 Linux device connections require `usbmuxd`. macOS builds are ad-hoc signed and have no Apple notarization. Windows installers have no Authenticode signature.
 
+### SignStudio 1.0.6
+
+- macOS: the whole app is now ad-hoc signed on both Apple Silicon and Intel. In earlier releases the Apple Silicon signature was incomplete and the Intel app was unsigned. macOS still asks you to allow the app in **System Settings → Privacy & Security** the first time you open it.
+
 ### SignStudio 1.0.5
 
 - Follow three steps to choose an IPA, select your devices, and install. SignStudio checks device readiness, the iOS version, and available signing profiles. Advanced IPA editing stays under **Advanced**.

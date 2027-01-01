@@ -26,11 +26,22 @@ pub struct IpaInfo {
     pub executable_name: String,
     pub icon_base64: Option<String>,
     pub is_encrypted: bool,
+    #[serde(default)]
+    pub embedded_profile: Option<EmbeddedInstallProfile>,
     pub has_watch_app: bool,
     pub file_sharing_enabled: bool,
     pub supported_devices: Vec<String>,
     pub plugins: Vec<PluginInfo>,
     pub dylibs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbeddedInstallProfile {
+    pub bundle_id_pattern: String,
+    pub profile_type: String,
+    pub provisioned_devices: Vec<String>,
+    pub expires_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -116,7 +127,12 @@ pub struct VaultCertificate {
     pub expires_at: String,
     pub days_left: i64,
     pub p12_path: String,
-    pub password: String,
+    #[serde(default, rename = "password", skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) key_credential: Option<String>,
+    #[serde(default)]
+    pub fingerprint_sha256: String,
     pub sha1: String,
     pub source: String, // "p12" | "keychain"
 }
@@ -140,6 +156,8 @@ pub struct VaultProfile {
     pub time_sensitive_notifications: bool,
     pub get_task_allow: bool,
     pub provisioned_devices: Vec<String>,
+    #[serde(default)]
+    pub certificate_fingerprints: Vec<String>,
     pub expires_at: String,
     pub days_left: i64,
 }
@@ -183,6 +201,8 @@ pub struct AscConfig {
     pub key_id: String,
     pub private_key_path: String,
     pub team_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) key_credential: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,6 +224,9 @@ pub struct AscCertificate {
     pub display_name: String,
     pub certificate_type: String,
     pub expiration_date: String,
+    pub fingerprint_sha256: String,
+    #[serde(skip)]
+    pub(crate) certificate_content: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,6 +240,25 @@ pub struct CreatePushProfileRequest {
     pub enable_push: bool,
     pub enable_communication: bool,
     pub enable_time_sensitive: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrepareAppleSigningRequest {
+    pub app_name: String,
+    pub bundle_id: String,
+    pub device_udids: Vec<String>,
+    pub preferred_cert_id: Option<String>,
+    pub register_missing: bool,
+    pub create_certificate: bool,
+    pub enable_push: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedAppleSigning {
+    pub certificate: VaultCertificate,
+    pub profile: VaultProfile,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,6 +374,8 @@ pub struct AppDatabase {
     pub github_token: Option<String>,
     #[serde(default = "default_true")]
     pub auto_cleanup_after_install: bool,
+    #[serde(default, skip_deserializing)]
+    pub credential_migration_pending: bool,
 }
 
 impl Default for AppDatabase {
@@ -344,6 +388,7 @@ impl Default for AppDatabase {
             altstore_sources: Vec::new(),
             github_token: None,
             auto_cleanup_after_install: true,
+            credential_migration_pending: false,
         }
     }
 }

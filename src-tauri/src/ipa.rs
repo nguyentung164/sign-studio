@@ -133,12 +133,22 @@ pub fn inspect_ipa(path: &Path) -> Result<IpaInfo> {
     }
     plugins.sort_by(|a, b| b.is_notification.cmp(&a.is_notification).then(a.name.cmp(&b.name)));
 
-    // Check encryption status on main Mach-O executable (read first 512KB max to keep fast!)
-    let is_encrypted = if !executable_name.is_empty() {
+    // Inspect a bounded prefix of the main executable for encryption and signature metadata.
+    let (is_encrypted, has_signature) = if !executable_name.is_empty() {
         let exec_entry = format!("{}{}", app_prefix, executable_name);
-        check_zip_macho_encrypted(&mut archive, &exec_entry).unwrap_or(false)
+        zip_macho_metadata(&mut archive, &exec_entry).unwrap_or_default()
     } else {
-        false
+        (false, false)
+    };
+    let embedded_profile = if has_signature && !is_encrypted {
+        archive.by_name(&format!("{app_prefix}embedded.mobileprovision")).ok().and_then(|entry| {
+            const LIMIT: u64 = 2 * 1024 * 1024;
+            let mut bytes = Vec::new();
+            entry.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+            (bytes.len() as u64 <= LIMIT).then(|| crate::signer::inspect_embedded_profile(&bytes).ok()).flatten()
+        })
+    } else {
+        None
     };
 
     // Pick largest icon candidate and un-crush Apple CgBI PNG if needed
@@ -176,6 +186,7 @@ pub fn inspect_ipa(path: &Path) -> Result<IpaInfo> {
         executable_name,
         icon_base64,
         is_encrypted,
+        embedded_profile,
         has_watch_app,
         file_sharing_enabled,
         supported_devices,
@@ -191,48 +202,87 @@ fn read_zip_entry(archive: &mut ZipArchive<File>, name: &str) -> Result<Vec<u8>>
     Ok(buf)
 }
 
-fn check_zip_macho_encrypted(archive: &mut ZipArchive<File>, name: &str) -> Result<bool> {
+fn zip_macho_metadata(archive: &mut ZipArchive<File>, name: &str) -> Result<(bool, bool)> {
     let mut entry = archive.by_name(name)?;
-    let mut buf = vec![0u8; (entry.size().min(1024 * 1024)) as usize];
+    let size = entry.size();
+    let mut buf = vec![0u8; (size.min(1024 * 1024)) as usize];
     entry.read_exact(&mut buf)?;
-    Ok(is_macho_bytes_encrypted(&buf))
+    Ok(macho_metadata(&buf, size))
 }
 
-fn is_macho_bytes_encrypted(bytes: &[u8]) -> bool {
-    match Mach::parse(bytes) {
-        Ok(Mach::Binary(macho)) => check_single_macho_encrypted(&macho),
+fn macho_metadata(bytes: &[u8], size: u64) -> (bool, bool) {
+    match Mach::parse_lossy(bytes) {
+        Ok(Mach::Binary(macho)) => single_macho_metadata(&macho, size),
         Ok(Mach::Fat(fat)) => {
-            for i in 0..fat.narches {
-                if let Ok(goblin::mach::SingleArch::MachO(macho)) = fat.get(i) {
-                    if check_single_macho_encrypted(&macho) {
-                        return true;
-                    }
-                }
+            use goblin::mach::fat::{SIZEOF_FAT_ARCH, SIZEOF_FAT_HEADER};
+            let available = bytes.len().saturating_sub(SIZEOF_FAT_HEADER) / SIZEOF_FAT_ARCH;
+            if fat.narches > available.min(64) {
+                return (false, false);
             }
-            false
+            let mut encrypted = false;
+            let mut signed = fat.narches > 0;
+            for arch in fat.iter_arches() {
+                let flags = arch.ok().and_then(|arch| {
+                    let offset = arch.offset as usize;
+                    let end = offset.checked_add(arch.size as usize)?;
+                    if end as u64 > size { return None; }
+                    let prefix = bytes.get(offset..end.min(bytes.len()))?;
+                    MachO::parse_lossy(prefix, 0).ok().map(|macho| single_macho_metadata(&macho, u64::from(arch.size)))
+                });
+                encrypted |= flags.is_some_and(|(encrypted, _)| encrypted);
+                signed &= flags.is_some_and(|(_, signed)| signed);
+            }
+            (encrypted, signed)
         }
-        Err(_) => false,
+        Err(_) => (false, false),
     }
 }
 
-fn check_single_macho_encrypted(macho: &MachO) -> bool {
+fn single_macho_metadata(macho: &MachO, size: u64) -> (bool, bool) {
     use goblin::mach::load_command::CommandVariant;
+    let mut encrypted = false;
+    let mut signed = false;
     for lc in &macho.load_commands {
         match lc.command {
-            CommandVariant::EncryptionInfo32(info) => {
-                if info.cryptid != 0 {
-                    return true;
-                }
-            }
-            CommandVariant::EncryptionInfo64(info) => {
-                if info.cryptid != 0 {
-                    return true;
-                }
-            }
+            CommandVariant::EncryptionInfo32(info) => encrypted |= info.cryptid != 0,
+            CommandVariant::EncryptionInfo64(info) => encrypted |= info.cryptid != 0,
+            CommandVariant::CodeSignature(info) => signed |= info.dataoff > 0 && info.datasize > 0
+                && u64::from(info.dataoff) + u64::from(info.datasize) <= size,
             _ => {}
         }
     }
-    false
+    (encrypted, signed)
+}
+
+#[cfg(test)]
+#[test]
+fn macho_signature_metadata_requires_a_valid_range_and_detects_encryption() {
+    fn put(buf: &mut [u8], offset: usize, value: u32) {
+        buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    let mut buf = [0_u8; 128];
+    put(&mut buf, 0, 0xfeed_facf);
+    put(&mut buf, 4, 0x0100_000c); // ARM64
+    put(&mut buf, 12, 2); // MH_EXECUTE
+    assert_eq!(macho_metadata(&buf, 128), (false, false));
+
+    put(&mut buf, 16, 1);
+    put(&mut buf, 20, 16);
+    put(&mut buf, 32, 0x1d); // LC_CODE_SIGNATURE
+    put(&mut buf, 36, 16);
+    put(&mut buf, 40, 96);
+    put(&mut buf, 44, 16);
+    assert_eq!(macho_metadata(&buf[..80], 128), (false, true));
+    assert_eq!(macho_metadata(&buf, 100), (false, false));
+
+    put(&mut buf, 16, 2);
+    put(&mut buf, 20, 40);
+    put(&mut buf, 48, 0x2c); // LC_ENCRYPTION_INFO_64
+    put(&mut buf, 52, 24);
+    put(&mut buf, 64, 1);
+    assert_eq!(macho_metadata(&buf, 128), (true, true));
+    assert_eq!(macho_metadata(&[0xca, 0xfe, 0xba, 0xbe, 0xff, 0xff, 0xff, 0xff], 128), (false, false));
 }
 
 fn classify_extension(ext_point: &str, name: &str) -> (String, bool) {

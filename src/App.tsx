@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
@@ -23,12 +24,17 @@ import { DevicesPage } from "./pages/DevicesPage";
 import { GithubBuilderPage } from "./pages/GithubBuilderPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SignerPage } from "./pages/SignerPage";
-import { SourcesPage } from "./pages/SourcesPage";
 import { VaultPage } from "./pages/VaultPage";
 import {
   createDefaultSigningOptions,
   type AppDatabase,
+  type BatchJobResult,
+  type PreflightIssue,
+  type PrepareAppleSigningRequest,
   type DeviceInfo,
+  type DeviceProgress,
+  type DeviceProgressEvent,
+  type InstallGuidance,
   type JobProgressEvent,
   type LogEvent,
   type PlatformInfo,
@@ -37,7 +43,19 @@ import {
   type VaultCertificate,
 } from "./types";
 
-type NavTab = "signer" | "github" | "vault" | "devices" | "sources" | "settings";
+type NavTab = "signer" | "devices" | "vault" | "github" | "settings";
+
+function requiresNewerIos(minimum: string, installed: string): boolean {
+  const version = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?$/;
+  const target = version.exec(minimum.trim());
+  const current = version.exec(installed.trim());
+  if (!target || !current) return false;
+  for (const index of [1, 2, 3]) {
+    const difference = Number(target[index] ?? 0) - Number(current[index] ?? 0);
+    if (difference !== 0) return difference > 0;
+  }
+  return false;
+}
 
 function SignStudioApp() {
   const { lang, setLang, t } = useI18n();
@@ -51,9 +69,13 @@ function SignStudioApp() {
     altstoreSources: [],
     githubToken: null,
     autoCleanupAfterInstall: true,
+    credentialMigrationPending: false,
   });
   const [keychainCerts, setKeychainCerts] = useState<VaultCertificate[]>([]);
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
+  const [scanningDevices, setScanningDevices] = useState(false);
+  const [deviceService, setDeviceService] = useState<boolean | null>(null);
+  const scanInProgress = useRef(false);
   const [selectedDeviceUdids, setSelectedDeviceUdids] = useState<string[]>([]);
 
   const [queue, setQueue] = useState<QueueItem[]>([]);
@@ -61,6 +83,10 @@ function SignStudioApp() {
   queueRef.current = queue;
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [isRunning, setIsRunning] = useState(false);
+  const [installResults, setInstallResults] = useState<Record<string, BatchJobResult>>({});
+  const [installProgress, setInstallProgress] = useState<Record<string, Record<string, DeviceProgress>>>({});
+  const [guidance, setGuidance] = useState<InstallGuidance | null>(null);
+  const [readiness, setReadiness] = useState<{ issues: PreflightIssue[] | null; error: string | null }>({ issues: null, error: null });
 
   const [logs, setLogs] = useState<LogEvent[]>([]);
   const [logDrawerOpen, setLogDrawerOpen] = useState(false);
@@ -127,14 +153,20 @@ function SignStudioApp() {
   }, []);
 
   const refreshDevices = useCallback(async () => {
+    if (scanInProgress.current) return;
+    scanInProgress.current = true;
+    setScanningDevices(true);
     try {
-      const list = await api.listDevices();
-      setDevices(list);
-      // Keep only still-connected selected devices; never auto-select a device without user choice
-      setSelectedDeviceUdids((prev) => prev.filter((u) => list.some((d) => d.udid === u)));
+      const scan = await api.scanInstallDevices();
+      setDevices(scan.devices);
+      setDeviceService(scan.usbServiceAvailable);
+      // Retain explicit selections that are still connected.
+      setSelectedDeviceUdids((previous) => previous.filter((id) => scan.devices.some((device) => device.udid === id)));
     } catch {
-      setDevices([]);
-      setSelectedDeviceUdids([]);
+      setDeviceService(null);
+    } finally {
+      scanInProgress.current = false;
+      setScanningDevices(false);
     }
   }, []);
 
@@ -165,7 +197,13 @@ function SignStudioApp() {
         )
       );
     });
+    const unlistenDevice = listen<DeviceProgressEvent>("signstudio:device-progress", ({ payload }) => {
+      setInstallProgress((previous) => ({
+        ...previous, [payload.jobId]: { ...previous[payload.jobId], [payload.udid]: payload.progress },
+      }));
+    });
     return () => {
+      unlistenDevice.then((unlisten) => unlisten());
       unlistenLog.then((fn) => fn());
       unlistenProg.then((fn) => fn());
     };
@@ -451,96 +489,142 @@ function SignStudioApp() {
     );
   };
 
-  const isValidBundleId = (bid: string) =>
-    /^[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*(?:\.[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*)+$/.test(bid);
+  const selectedItem = queue.find((q) => q.jobId === selectedJobId) ?? queue[0] ?? null;
+  const selectedIpa = selectedItem?.ipa;
+  const selectedOptions = selectedItem?.options;
+  const selectedDevices = useMemo(
+    () => devices.filter((device) => selectedDeviceUdids.includes(device.udid)),
+    [devices, selectedDeviceUdids]
+  );
 
-  const handleRunBatch = async () => {
-    if (queue.length === 0 || appOperation.current) return;
+  const shouldRescan = activeTab === "signer" && !!selectedIpa && !isRunning
+    && (devices.length === 0 || devices.some((device) => !device.paired));
+  useEffect(() => {
+    if (!shouldRescan) return;
+    const interval = window.setInterval(() => { void refreshDevices(); }, 7000);
+    return () => window.clearInterval(interval);
+  }, [shouldRescan, refreshDevices]);
 
-    // Preflight validation across every queued IPA before starting heavy signing work
-    for (const item of queue) {
-      const mode = item.options.signingMode;
-      const needsCert = mode === "certificate_sign" || mode === "export_ipa";
-      if (needsCert) {
-        if (!item.options.certId && !item.options.keychainIdentity) {
-          setSelectedJobId(item.jobId);
-          notify(
-            lang === "vi"
-              ? `Vui lòng chọn Chứng chỉ ký cho ${item.ipa.displayName}`
-              : `Please select a Signing Certificate for ${item.ipa.displayName}`,
-            "error"
-          );
-          return;
-        }
-        if (!item.options.profileId) {
-          setSelectedJobId(item.jobId);
-          notify(
-            lang === "vi"
-              ? `Vui lòng chọn Hồ sơ cấp phép (.mobileprovision) cho ${item.ipa.displayName}`
-              : `Please select a Provisioning Profile for ${item.ipa.displayName}`,
-            "error"
-          );
-          return;
-        }
+  const checkJob = useCallback(async (ipa: QueueItem["ipa"], options: SigningOptions) => {
+    const issues = await api.preflightJob(ipa, options, selectedDeviceUdids);
+    if (options.signingMode !== "export_ipa") {
+      for (const device of selectedDevices.filter((device) => !device.paired)) {
+        issues.push({ code: "target_unpaired", detail: device.udid });
       }
-      if (item.options.bundleIdMode === "custom") {
-        const bid = (item.options.customBundleId ?? "").trim();
-        if (!bid || !isValidBundleId(bid)) {
-          setSelectedJobId(item.jobId);
-          notify(
-            lang === "vi"
-              ? `Bundle ID tùy chỉnh không hợp lệ cho ${item.ipa.displayName} (vd: com.example.app)`
-              : `Invalid Custom Bundle ID for ${item.ipa.displayName} (e.g. com.example.app)`,
-            "error"
-          );
-          return;
-        }
+      const minimum = options.signingMode === "normal_install" ? ipa.minIosVersion : options.customMinIos || ipa.minIosVersion;
+      for (const device of selectedDevices.filter((entry) => requiresNewerIos(minimum, entry.iosVersion))) {
+        issues.push({ code: "target_os", detail: `${device.name} · iOS ${device.iosVersion} → ${minimum}+` });
       }
     }
+    return issues;
+  }, [selectedDevices, selectedDeviceUdids]);
 
+  useEffect(() => {
+    setGuidance(null);
+    if (!selectedIpa || !selectedOptions) return;
+    let current = true;
+    setReadiness({ issues: null, error: null });
+    const timer = window.setTimeout(async () => {
+      try {
+        const issues = await checkJob(selectedIpa, selectedOptions);
+        if (!current) return;
+        setReadiness({ issues, error: null });
+        const suggestPair = issues.some(({ code }) => code.startsWith("profile_") || code.startsWith("cert_"));
+        if (selectedDeviceUdids.length === 0 && !suggestPair) return;
+        const suggestions = await api.installGuidance(selectedIpa, selectedOptions, selectedDeviceUdids, suggestPair)
+          .catch(() => null);
+        if (current) setGuidance(suggestions);
+      } catch (error) {
+        if (current) setReadiness({ issues: null, error: String(error) });
+      }
+    }, 140);
+    return () => { current = false; window.clearTimeout(timer); };
+  }, [selectedIpa, selectedOptions, checkJob, selectedDeviceUdids, db.profiles, allCertificates]);
+
+  const handleRunBatch = async (only?: QueueItem) => {
+    const jobs = only ? [only] : queue;
+    if (jobs.length === 0 || appOperation.current) return;
     appOperation.current = "batch";
     setIsRunning(true);
-    setLogDrawerOpen(true);
-
-    const requests = queue.map((item) => ({
-      jobId: item.jobId,
-      ipaPath: item.ipa.path,
-      options: item.options,
-      deviceUdids: selectedDeviceUdids,
-    }));
-
     try {
-      const outputs = await api.runBatchJobs(requests);
-      const okCount = outputs.length;
-      const failCount = requests.length - okCount;
-      if (failCount === 0) {
-        notify(
-          lang === "vi"
-            ? `Hoàn tất thành công ${okCount}/${requests.length} IPA!`
-            : `Completed ${okCount}/${requests.length} IPA(s) successfully!`,
-          "success"
-        );
-      } else if (okCount > 0) {
-        notify(
-          lang === "vi"
-            ? `Hoàn tất ${okCount}/${requests.length} IPA · ${failCount} lỗi (xem Log)`
-            : `Completed ${okCount}/${requests.length} IPA(s) · ${failCount} failed (check Logs)`,
-          "error"
-        );
-      } else {
-        notify(
-          lang === "vi"
-            ? `Thất bại ${failCount}/${requests.length} IPA — mở Log để xem lỗi chi tiết`
-            : `Failed ${failCount}/${requests.length} IPA(s) — check Logs for details`,
-          "error"
-        );
+      for (const item of jobs) {
+        const issues = await checkJob(item.ipa, item.options);
+        if (issues.length > 0) {
+          setSelectedJobId(item.jobId);
+          setActiveTab("signer");
+          setReadiness({ issues, error: null });
+          notify(`${item.ipa.displayName} · ${t(`check_${issues[0].code}`)}`, "error");
+          return;
+        }
       }
-    } catch (e: unknown) {
-      notify(String(e), "error");
+      setInstallProgress((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => !jobs.some((job) => job.jobId === id))));
+      setInstallResults((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => !jobs.some((job) => job.jobId === id))));
+      const requests = jobs.map((item) => ({
+        jobId: item.jobId,
+        ipaPath: item.ipa.path,
+        options: item.options,
+        deviceUdids: selectedDeviceUdids,
+      }));
+      const results = await api.runBatchJobs(requests);
+      setInstallResults((previous) => ({ ...previous, ...Object.fromEntries(results.map((result) => [result.jobId, result])) }));
+      const failed = results.filter((result) => result.error || result.devices.some((device) => device.error));
+      if (failed[0]) {
+        setSelectedJobId(failed[0].jobId);
+        setActiveTab("signer");
+        setLogDrawerOpen(false);
+      }
+      notify(`${t("install_batch_completed")} ${results.length - failed.length}/${results.length} IPA`,
+        failed.length > 0 ? "error" : "success");
+      await refreshVault();
+    } catch (error: unknown) {
+      notify(String(error), "error");
     } finally {
       appOperation.current = null;
       setIsRunning(false);
+    }
+  };
+
+  const handleRetryInstallation = async (item: QueueItem, udids: string[], replace: boolean, verifyFirst: boolean) => {
+    if (appOperation.current) return;
+    appOperation.current = "batch";
+    setIsRunning(true);
+    try {
+      if (replace || verifyFirst) {
+        const names = udids.map((id) => devices.find((device) => device.udid === id)?.name ?? id);
+        const confirmed = await ask(
+          `${item.ipa.displayName} · ${names.join(", ")}
+
+${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
+          { title: t(replace ? "install_replace" : "install_retry"), kind: "warning",
+            okLabel: t(replace ? "install_replace" : "install_retry"), cancelLabel: t("cancel") },
+        );
+        if (!confirmed) return;
+      }
+      const result = await api.retryInstallation(item.jobId, udids, replace);
+      setInstallResults((previous) => ({ ...previous, [item.jobId]: result }));
+    } catch (error: unknown) {
+      notify(String(error), "error");
+    } finally {
+      appOperation.current = null;
+      setIsRunning(false);
+    }
+  };
+
+  const handlePrepareAppleSigning = async (item: QueueItem, request: PrepareAppleSigningRequest) => {
+    if (appOperation.current) throw new Error(t("processing_batch"));
+    appOperation.current = "batch";
+    setIsRunning(true);
+    try {
+      const { certificate, profile } = await api.ascPrepareSigning(request);
       await refreshVault();
+      setQueue((prior) => prior.map((queued) => queued.jobId !== item.jobId ? queued : {
+        ...queued,
+        options: { ...queued.options, certId: certificate.id, profileId: profile.id, keychainIdentity: null },
+      }));
+      notify(t("readiness_profile_created"));
+    } finally {
+      appOperation.current = null;
+      setIsRunning(false);
     }
   };
 
@@ -566,9 +650,7 @@ function SignStudioApp() {
   };
 
   // Active selected profile for UDID warning checks in Dock & Devices table
-  const selectedItem = queue.find((q) => q.jobId === selectedJobId) ?? queue[0] ?? null;
-  const activeProfile =
-    db.profiles.find((p) => p.id === selectedItem?.options.profileId) ?? db.profiles[0] ?? null;
+  const activeProfile = db.profiles.find((p) => p.id === selectedItem?.options.profileId) ?? null;
 
   const noDeviceNeededAll =
     queue.length > 0 &&
@@ -589,19 +671,18 @@ function SignStudioApp() {
 
   const navItems: { id: NavTab; label: string; badge?: number; accentBadge?: boolean }[] = [
     { id: "signer", label: t("nav_signer"), badge: queue.length || undefined },
-    { id: "github", label: t("nav_github") },
-    {
-      id: "vault",
-      label: t("nav_vault"),
-      badge: db.profiles.length + allCertificates.length || undefined,
-    },
     {
       id: "devices",
       label: t("nav_devices"),
       badge: devices.length || undefined,
       accentBadge: devices.length > 0,
     },
-    { id: "sources", label: t("nav_sources") },
+    {
+      id: "vault",
+      label: t("nav_vault"),
+      badge: db.profiles.length + allCertificates.length || undefined,
+    },
+    { id: "github", label: t("nav_github") },
   ];
 
   return (
@@ -723,6 +804,23 @@ function SignStudioApp() {
             presets={db.presets}
             cachedFrameworks={platformInfo?.cachedFrameworks ?? []}
             isRunning={isRunning}
+            onRefreshFrameworks={refreshVault}
+            onNotify={notify}
+            readiness={{
+              ...readiness, guidance, devices, selectedDevices, os: desktopOs, hasAppleConfig: !!db.ascConfig,
+              scanning: scanningDevices, deviceService,
+              result: selectedItem ? installResults[selectedItem.jobId] : undefined,
+              progress: selectedItem ? installProgress[selectedItem.jobId] : undefined,
+              busy: isRunning || updater.phase === "installing",
+              canRun: !!selectedItem && !isRunning && updater.phase !== "installing" && !appOperation.current,
+              onToggleDevice: handleToggleDevice, onScan: refreshDevices, onRefreshVault: refreshVault,
+              onPatchOptions: (patch) => { if (selectedItem) handleUpdateOptions(selectedItem.jobId, patch); },
+              onRun: () => handleRunBatch(selectedItem ?? undefined),
+              onRetry: (udids, replace, verifyFirst) => selectedItem
+                ? handleRetryInstallation(selectedItem, udids, replace, verifyFirst) : Promise.resolve(),
+              onPrepare: (request) => selectedItem ? handlePrepareAppleSigning(selectedItem, request) : Promise.resolve(),
+              onError: (message) => notify(message, "error"),
+            }}
             onSavePreset={handleSavePreset}
           />
         )}
@@ -743,6 +841,7 @@ function SignStudioApp() {
             certificates={allCertificates}
             profiles={db.profiles}
             ascConfig={db.ascConfig}
+            credentialMigrationPending={db.credentialMigrationPending}
             connectedDevices={devices}
             onRefreshVault={refreshVault}
             onNotify={notify}
@@ -756,18 +855,6 @@ function SignStudioApp() {
             selectedDeviceUdids={selectedDeviceUdids}
             onToggleDevice={handleToggleDevice}
             onRefreshDevices={refreshDevices}
-            onNotify={notify}
-          />
-        )}
-
-        {activeTab === "sources" && (
-          <SourcesPage
-            sources={db.altstoreSources}
-            onRefreshVault={refreshVault}
-            onAddDownloadedIpaToQueue={async (p) => {
-              await handleAddIpas([p]);
-              setActiveTab("signer");
-            }}
             onNotify={notify}
           />
         )}
@@ -812,7 +899,7 @@ function SignStudioApp() {
       {/* ==================== UNIFIED FLOATING BOTTOM ACTION DOCK ==================== */}
       <footer className="mx-3.5 mb-3 px-3.5 py-2.5 rounded-[18px] bg-[#181c27] shadow-xl shadow-black/35 flex items-center justify-between gap-3 shrink-0">
         {/* Adaptive Multi-Device Selector (1–3 inline chips; 4–10+ clean slide-up popover) */}
-        <DeviceDockPicker
+        {activeTab !== "signer" ? <DeviceDockPicker
           devices={devices}
           selectedUdids={selectedDeviceUdids}
           activeProfile={activeProfile}
@@ -821,7 +908,7 @@ function SignStudioApp() {
           onSelectAll={(udids) => !isRunning && setSelectedDeviceUdids(udids)}
           onClearAll={() => !isRunning && setSelectedDeviceUdids([])}
           onRefresh={refreshDevices}
-        />
+        /> : <span />}
 
         {/* Right Side: Unified Log Button + Primary Batch CTA */}
         <div className="flex items-center gap-2 shrink-0">
@@ -845,9 +932,9 @@ function SignStudioApp() {
             )}
           </button>
 
-          <button
+          {(activeTab !== "signer" || queue.length > 1) && <button
             disabled={!canRun}
-            onClick={handleRunBatch}
+            onClick={() => void handleRunBatch()}
             className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all ${
               canRun
                 ? "bg-gradient-to-r from-[#7c6cff] via-[#5b7cfa] to-[#38bdf8] hover:brightness-110 text-white shadow-lg shadow-indigo-500/30 cursor-pointer"
@@ -859,6 +946,8 @@ function SignStudioApp() {
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 {t("processing_batch")}
               </>
+            ) : activeTab === "signer" ? (
+              <><Play className="w-3.5 h-3.5" /> {t("guide_run_queue")} · {queue.length} IPA</>
             ) : noDeviceNeededAll ? (
               <>
                 <Download className="w-3.5 h-3.5" />
@@ -871,7 +960,7 @@ function SignStudioApp() {
                 {t("btn_devices_unit")}
               </>
             )}
-          </button>
+          </button>}
         </div>
       </footer>
 

@@ -1,10 +1,11 @@
+use crate::installation::DeviceProgress;
 use crate::models::{DeviceInfo, InstalledAppInfo};
 use anyhow::{anyhow, Result};
 use idevice::afc::opcode::AfcFopenMode;
 use idevice::afc::AfcClient;
 use idevice::installation_proxy::InstallationProxyClient;
 use idevice::lockdown::LockdownClient;
-use idevice::provider::UsbmuxdProvider;
+use idevice::provider::{IdeviceProvider, UsbmuxdProvider};
 use idevice::syslog_relay::SyslogRelayClient;
 use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection};
 use idevice::IdeviceService;
@@ -26,71 +27,67 @@ struct InstallConfirmationTimeout {
     seconds: u64,
 }
 
+pub fn installation_outcome_uncertain(error: &anyhow::Error) -> bool {
+    error.is::<InstallConfirmationTimeout>()
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceScan {
+    pub devices: Vec<DeviceInfo>,
+    pub usb_service_available: bool,
+}
+
 pub async fn list_devices() -> Result<Vec<DeviceInfo>> {
+    Ok(scan_devices().await.devices)
+}
+
+pub async fn scan_devices() -> DeviceScan {
+    use futures_util::{stream, StreamExt};
     let mut map: HashMap<String, DeviceInfo> = HashMap::new();
-
-    // 1. Cross-platform discovery via pure-Rust usbmuxd (works on BOTH macOS & Windows)
-    if let Ok(mut mux) = UsbmuxdConnection::default().await {
-        if let Ok(devs) = mux.get_devices().await {
-            for dev in devs {
-                let conn_label = match &dev.connection_type {
-                    Connection::Usb => "USB".to_string(),
-                    Connection::Network(_) => "Wi-Fi".to_string(),
-                    Connection::Unknown(s) => s.clone(),
-                };
-
-                // Query device name / model / iOS version via LockdownClient
-                let provider = dev.to_provider(UsbmuxdAddr::default(), "SignStudio");
-                let (name, model, ios_version, paired) = query_lockdown_info(&provider).await;
-
-                if let Some(existing) = map.get_mut(&dev.udid) {
-                    if existing.connection != conn_label {
-                        existing.connection = "USB + Wi-Fi".to_string();
-                    }
-                } else {
-                    map.insert(
-                        dev.udid.clone(),
-                        DeviceInfo {
-                            udid: dev.udid.clone(),
-                            name,
-                            model,
-                            ios_version,
-                            connection: conn_label,
-                            transport: "usbmuxd".to_string(),
-                            battery_level: None,
-                            paired,
-                        },
-                    );
-                }
-            }
+    let usb = timeout(Duration::from_secs(5), async {
+        let mut mux = UsbmuxdConnection::default().await?;
+        mux.get_devices().await
+    }).await;
+    let usb_service_available = matches!(&usb, Ok(Ok(_)));
+    if let Ok(Ok(devs)) = usb {
+        let results = stream::iter(devs).map(|dev| async move {
+            let connection = match &dev.connection_type {
+                Connection::Usb => "USB".to_owned(),
+                Connection::Network(_) => "Wi-Fi".to_owned(),
+                Connection::Unknown(name) => name.clone(),
+            };
+            let provider = dev.to_provider(UsbmuxdAddr::default(), "SignStudio");
+            let (name, model, ios_version, paired) = timeout(Duration::from_secs(4), query_lockdown_info(&provider))
+                .await.unwrap_or_else(|_| ("iOS Device".into(), String::new(), String::new(), false));
+            DeviceInfo { udid: dev.udid, name, model, ios_version, connection,
+                transport: "usbmuxd".into(), battery_level: None, paired }
+        }).buffer_unordered(6).collect::<Vec<_>>().await;
+        for item in results {
+            map.entry(item.udid.clone()).and_modify(|old| {
+                let connection = if old.connection == item.connection { old.connection.clone() }
+                    else { "USB + Wi-Fi".to_owned() };
+                if item.paired && !old.paired { *old = item.clone(); }
+                old.connection = connection;
+            }).or_insert(item);
         }
     }
 
-    // 2. On macOS, also merge CoreDevice Wi-Fi / paired devices from `xcrun devicectl`
     #[cfg(target_os = "macos")]
-    {
-        if let Ok(core_devs) = list_macos_devicectl_devices().await {
-            for cd in core_devs {
-                map.entry(cd.udid.clone())
-                    .and_modify(|existing| {
-                        if existing.name == "iOS Device" && !cd.name.is_empty() {
-                            existing.name = cd.name.clone();
-                        }
-                        if existing.ios_version.is_empty() {
-                            existing.ios_version = cd.ios_version.clone();
-                        }
-                        if existing.model.is_empty() {
-                            existing.model = cd.model.clone();
-                        }
-                    })
-                    .or_insert(cd);
-            }
+    if let Ok(Ok(core_devices)) = timeout(Duration::from_secs(6), list_macos_devicectl_devices()).await {
+        for item in core_devices {
+            map.entry(item.udid.clone()).and_modify(|previous| {
+                if previous.name == "iOS Device" && !item.name.is_empty() { previous.name = item.name.clone(); }
+                if previous.ios_version.is_empty() { previous.ios_version = item.ios_version.clone(); }
+                if previous.model.is_empty() { previous.model = item.model.clone(); }
+                previous.paired |= item.paired;
+            }).or_insert(item);
         }
     }
 
-    let mut list: Vec<DeviceInfo> = map.into_values().collect();
-    list.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(list)
+    let mut devices: Vec<_> = map.into_values().collect();
+    devices.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.udid.cmp(&b.udid)));
+    DeviceScan { devices, usb_service_available }
 }
 
 async fn query_lockdown_info(provider: &UsbmuxdProvider) -> (String, String, String, bool) {
@@ -100,6 +97,10 @@ async fn query_lockdown_info(provider: &UsbmuxdProvider) -> (String, String, Str
     let mut paired = false;
 
     if let Ok(mut lc) = LockdownClient::connect(provider).await {
+        // Public device properties alone do not prove that this computer is trusted.
+        if let Ok(pairing) = provider.get_pairing_file().await {
+            paired = lc.start_session(&pairing).await.is_ok();
+        }
         if let Ok(v) = lc.get_value(Some("DeviceName"), None).await {
             if let Some(s) = v.as_string() {
                 name = s.to_string();
@@ -115,7 +116,6 @@ async fn query_lockdown_info(provider: &UsbmuxdProvider) -> (String, String, Str
                 ios = s.to_string();
             }
         }
-        paired = !ios.is_empty();
     }
     (name, model, ios, paired)
 }
@@ -126,6 +126,7 @@ async fn list_macos_devicectl_devices() -> Result<Vec<DeviceInfo>> {
     let json_path = tmp.path().to_path_buf();
 
     let output = tokio::process::Command::new("xcrun")
+        .kill_on_drop(true)
         .args([
             "devicectl",
             "list",
@@ -246,8 +247,9 @@ pub async fn install_to_device(
     bundle_id: Option<&str>,
     auto_replace_mismatched: bool,
     log: &(dyn Fn(&str) + Send + Sync),
+    progress: &(dyn Fn(DeviceProgress) + Send + Sync),
 ) -> Result<()> {
-    match install_to_device_once(udid, ipa_path, unpacked_app_path, upload_chunk_mb, log).await {
+    match install_to_device_once(udid, ipa_path, unpacked_app_path, upload_chunk_mb, log, progress).await {
         Ok(()) => Ok(()),
         Err(first_err) => {
             let err_str = first_err.to_string();
@@ -259,6 +261,7 @@ pub async fn install_to_device(
                         "Conflicting profile detected for {} — uninstalling old version automatically...",
                         bid
                     ));
+                    progress(DeviceProgress::Removing);
                     let uninstall = timeout(Duration::from_secs(60), uninstall_app(udid, bid))
                         .await
                         .map_err(|_| {
@@ -290,6 +293,7 @@ pub async fn install_to_device(
                         unpacked_app_path,
                         upload_chunk_mb,
                         log,
+                        progress,
                     )
                     .await;
                 }
@@ -305,7 +309,9 @@ async fn install_to_device_once(
     unpacked_app_path: Option<&Path>,
     upload_chunk_mb: u32,
     log: &(dyn Fn(&str) + Send + Sync),
+    progress: &(dyn Fn(DeviceProgress) + Send + Sync),
 ) -> Result<()> {
+    progress(DeviceProgress::Connecting);
     // First try pure-Rust usbmuxd (USB / Wi-Fi lockdown — works on Windows & macOS)
     let device = timeout(DEVICE_CONNECT_TIMEOUT, async {
         let mut mux = UsbmuxdConnection::default().await?;
@@ -314,7 +320,7 @@ async fn install_to_device_once(
     .await;
     if let Ok(Ok(dev)) = device {
         let provider = dev.to_provider(UsbmuxdAddr::default(), "SignStudio");
-        match install_via_usbmuxd(&provider, ipa_path, upload_chunk_mb, log).await {
+        match install_via_usbmuxd(&provider, ipa_path, upload_chunk_mb, log, progress).await {
             Ok(()) => return Ok(()),
             Err(e) => {
                 if e.is::<InstallConfirmationTimeout>() {
@@ -335,7 +341,20 @@ async fn install_to_device_once(
     // Fallback on macOS: `xcrun devicectl device install app` (handles iOS 17–27 Wi-Fi CoreDevice seamlessly)
     #[cfg(target_os = "macos")]
     {
-        let target_path = unpacked_app_path.unwrap_or(ipa_path);
+        progress(DeviceProgress::CoreDevice);
+        let prepared = if unpacked_app_path.is_none() {
+            let ipa = ipa_path.to_path_buf();
+            log("Preparing the signed app for CoreDevice...");
+            Some(tokio::task::spawn_blocking(move || -> Result<_> {
+                let directory = tempfile::tempdir()?;
+                let app = crate::ipa::unpack_ipa(&ipa, directory.path())?;
+                Ok((directory, app))
+            }).await??)
+        } else {
+            None
+        };
+        let target_path = unpacked_app_path.or_else(|| prepared.as_ref().map(|(_, path)| path.as_path()))
+            .expect("CoreDevice requires an unpacked app path");
         log(&format!(
             "Installing via macOS CoreDevice (devicectl) -> {}...",
             udid
@@ -369,6 +388,10 @@ async fn install_to_device_once(
         }
         if !output.status.success() {
             let raw_err = format!("{} {}", stderr.trim(), stdout.trim());
+            let message = raw_err.to_ascii_lowercase();
+            if message.contains("timed out") || message.contains("time limit exceeded") {
+                return Err(InstallConfirmationTimeout { seconds: INSTALL_TIMEOUT.as_secs() }.into());
+            }
             return Err(anyhow!(format_friendly_install_error(&raw_err)));
         }
         log("Installed successfully via CoreDevice!");
@@ -427,10 +450,12 @@ async fn install_via_usbmuxd(
     ipa_path: &Path,
     upload_chunk_mb: u32,
     log: &(dyn Fn(&str) + Send + Sync),
+    progress: &(dyn Fn(DeviceProgress) + Send + Sync),
 ) -> Result<()> {
     let remote_path = format!("PublicStaging/SignStudio-{}.ipa", uuid::Uuid::new_v4());
     let install_result = async {
-        upload_ipa_via_afc(provider, ipa_path, &remote_path, upload_chunk_mb, log).await?;
+        upload_ipa_via_afc(provider, ipa_path, &remote_path, upload_chunk_mb, log, progress).await?;
+        progress(DeviceProgress::Installing { percent: None });
         log("Upload complete. Waiting for iOS to install the app...");
 
         let mut inst = timeout(
@@ -443,7 +468,10 @@ async fn install_via_usbmuxd(
         let install = inst.install_with_callback(
             &remote_path,
             None,
-            |(pct, ())| async move { log(&format!("iOS installation progress: {}%", pct)) },
+            |(pct, ())| async move {
+                progress(DeviceProgress::Installing { percent: (pct <= 100).then_some(pct) });
+                log(&format!("iOS installation progress: {}%", pct));
+            },
             (),
         );
         timeout(INSTALL_TIMEOUT, install)
@@ -473,6 +501,7 @@ async fn upload_ipa_via_afc(
     remote_path: &str,
     upload_chunk_mb: u32,
     log: &(dyn Fn(&str) + Send + Sync),
+    progress: &(dyn Fn(DeviceProgress) + Send + Sync),
 ) -> Result<()> {
     let mut local = tokio::fs::File::open(ipa_path).await?;
     let total_bytes = local.metadata().await?.len();
@@ -506,6 +535,8 @@ async fn upload_ipa_via_afc(
     let mut sent: u64 = 0;
     let mut last_pct = 0;
     let mut last_log = Instant::now();
+    let mut last_update = Instant::now();
+    progress(DeviceProgress::Uploading { sent_bytes: 0, total_bytes });
 
     loop {
         let n = local.read(&mut buf).await?;
@@ -514,8 +545,11 @@ async fn upload_ipa_via_afc(
         }
         // idevice sends up to 1 MiB per AFC write. Start a new deadline for each acknowledgment.
         for packet in buf[..n].chunks(MIB as usize) {
-            timeout(AFC_WRITE_TIMEOUT, remote.write_entire(packet))
-                .await
+            let write = timeout(AFC_WRITE_TIMEOUT, remote.write_entire(packet)).await;
+            if !matches!(&write, Ok(Ok(()))) {
+                progress(DeviceProgress::Uploading { sent_bytes: sent, total_bytes });
+            }
+            write
                 .map_err(|_| anyhow!(
                     "AFC upload timed out at {}% ({:.1}/{:.1} MiB confirmed). The device did not acknowledge the next packet within {} seconds.",
                     sent * 100 / total_bytes,
@@ -526,6 +560,10 @@ async fn upload_ipa_via_afc(
                 .map_err(|e| anyhow!("AFC upload failed at {}%: {}", sent * 100 / total_bytes, e))?;
             sent += packet.len() as u64;
             let pct = (sent * 100) / total_bytes;
+            if last_update.elapsed() >= Duration::from_millis(250) || sent == total_bytes {
+                progress(DeviceProgress::Uploading { sent_bytes: sent, total_bytes });
+                last_update = Instant::now();
+            }
             if pct >= last_pct + 10 || last_log.elapsed() >= Duration::from_secs(5) || sent == total_bytes {
                 log(&format!(
                     "Upload progress: {}% ({:.1}/{:.1} MiB)",

@@ -1,15 +1,20 @@
 pub mod apple_api;
+mod credentials;
 pub mod devices;
 pub mod github_builder;
 pub mod injector;
+mod installation;
 pub mod ipa;
 pub mod models;
+mod preflight;
 pub mod signer;
 pub mod storage;
 
 use chrono::Utc;
+use installation::{DeviceProgress, DeviceProgressEvent, DeviceResult, JobResult, RetryInstall};
 use models::*;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,6 +23,9 @@ use tauri::{AppHandle, Emitter, State};
 
 pub struct AppState {
     pub storage: Arc<Storage>,
+    apple_setup: tokio::sync::Mutex<()>,
+    install_operation: tokio::sync::Mutex<()>,
+    install_retries: Arc<std::sync::Mutex<HashMap<String, RetryInstall>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,7 +91,10 @@ fn get_platform_info(state: State<'_, AppState>) -> PlatformInfo {
     let mut cached = Vec::new();
     if let Ok(entries) = fs::read_dir(&fw_dir) {
         for e in entries.flatten() {
-            cached.push(e.file_name().to_string_lossy().to_string());
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') {
+                cached.push(name);
+            }
         }
     }
     cached.sort();
@@ -100,8 +111,17 @@ fn get_platform_info(state: State<'_, AppState>) -> PlatformInfo {
 }
 
 #[tauri::command]
-fn get_database(state: State<'_, AppState>) -> AppDatabase {
-    state.storage.snapshot()
+async fn get_database(state: State<'_, AppState>) -> Result<AppDatabase, String> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut database = storage.snapshot();
+        if database.credential_migration_pending {
+            // A locked/unavailable credential store leaves the legacy data available for retry.
+            let _ = storage.migrate_credentials();
+            database = storage.snapshot();
+        }
+        database
+    }).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -115,25 +135,60 @@ fn list_keychain_certs() -> Vec<VaultCertificate> {
 }
 
 #[tauri::command]
-fn import_certificate(
+async fn import_certificate(
     path: String,
     password: String,
     state: State<'_, AppState>,
 ) -> Result<VaultCertificate, String> {
-    let src = Path::new(&path);
-    // Validate first before copying into vault
-    let preview = signer::inspect_p12(src, &password, None).map_err(|e| e.to_string())?;
-    let dest_name = format!("{}.p12", preview.id);
-    let dest_path = state.storage.certs_dir().join(dest_name);
-    fs::copy(src, &dest_path).map_err(|e| e.to_string())?;
+    let password = zeroize::Zeroizing::new(password);
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || import_certificate_from_path(Path::new(&path), &password, &storage))
+        .await.map_err(|e| e.to_string())?
+}
 
-    let mut stored = signer::inspect_p12(&dest_path, &password, Some(preview.id))
-        .map_err(|e| e.to_string())?;
-    stored.name = preview.name;
-    state
-        .storage
-        .add_certificate(stored)
-        .map_err(|e| e.to_string())
+fn import_certificate_from_path(path: &Path, password: &str, storage: &Storage) -> Result<VaultCertificate, String> {
+    if password.is_empty() {
+        return (|| -> anyhow::Result<_> {
+            let (cert, key) = signer::read_unprotected_identity(path)?;
+            let id = uuid::Uuid::new_v4().to_string();
+            let credential = format!("imported-signing:{id}");
+            let dest = storage.certs_dir().join(format!("{id}.cer"));
+            let mut record = signer::inspect_certificate(&cert, &dest, Some(id), "imported_key")?;
+            record.name = path.file_stem().and_then(|name| name.to_str()).unwrap_or(&record.common_name).to_owned();
+            record.key_credential = Some(credential.clone());
+            credentials::write(&credential, &key)?;
+            let saved = fs::write(&dest, cert.constructed_data()).map_err(anyhow::Error::from)
+                .and_then(|_| storage.add_certificate(record));
+            if saved.is_err() {
+                let _ = credentials::remove(&credential);
+                storage.remove_managed_file(&dest, &storage.certs_dir());
+            }
+            saved
+        })().map_err(|e| e.to_string());
+    }
+    (|| -> anyhow::Result<_> {
+        let preview = signer::inspect_p12(path, password, None)?;
+        let dest_path = storage.certs_dir().join(format!("{}.p12", preview.id));
+        fs::copy(path, &dest_path)?;
+        let result = (|| -> anyhow::Result<_> {
+            let mut stored = signer::inspect_p12(&dest_path, password, Some(preview.id))?;
+            stored.name = preview.name;
+            let key = credentials::p12_id(&stored.id);
+            if !password.is_empty() {
+                credentials::write(&key, password.as_bytes())?;
+                stored.key_credential = Some(key.clone());
+            }
+            let saved = storage.add_certificate(stored);
+            if saved.is_err() && !password.is_empty() {
+                let _ = credentials::remove(&key);
+            }
+            saved
+        })();
+        if result.is_err() {
+            storage.remove_managed_file(&dest_path, &storage.certs_dir());
+        }
+        result
+    })().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -148,16 +203,15 @@ fn remove_certificate(id: String, state: State<'_, AppState>) -> Result<(), Stri
 fn import_profile(path: String, state: State<'_, AppState>) -> Result<VaultProfile, String> {
     let src = Path::new(&path);
     let preview = signer::inspect_mobileprovision(src, None).map_err(|e| e.to_string())?;
-    let dest_name = format!("{}.mobileprovision", preview.uuid);
+    let dest_name = format!("{}.mobileprovision", preview.id);
     let dest_path = state.storage.profiles_dir().join(dest_name);
     fs::copy(src, &dest_path).map_err(|e| e.to_string())?;
-
-    let stored =
-        signer::inspect_mobileprovision(&dest_path, Some(preview.id)).map_err(|e| e.to_string())?;
-    state
-        .storage
-        .add_profile(stored)
-        .map_err(|e| e.to_string())
+    let result = signer::inspect_mobileprovision(&dest_path, Some(preview.id))
+        .and_then(|stored| state.storage.add_profile(stored));
+    if result.is_err() {
+        state.storage.remove_managed_file(&dest_path, &state.storage.profiles_dir());
+    }
+    result.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -176,14 +230,32 @@ fn remove_preset(id: String, state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn import_hook_framework(path: String, state: State<'_, AppState>) -> Result<String, String> {
-    let src = Path::new(&path);
+async fn import_hook_framework(path: String, state: State<'_, AppState>) -> Result<String, String> {
+    let cache_dir = state.storage.frameworks_dir();
+    tokio::task::spawn_blocking(move || import_hook_framework_from_path(Path::new(&path), &cache_dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn inspect_tweak_runtime(tweaks: Vec<TweakItem>) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || injector::inspect_tweak_runtime(&tweaks))
+        .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+}
+
+fn import_hook_framework_from_path(src: &Path, cache_dir: &Path) -> Result<String, String> {
+    if src.is_file() && src.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
+        return injector::import_runtime_zip(src, cache_dir).map_err(|e| e.to_string());
+    }
     let fname = src
         .file_name()
         .ok_or_else(|| "Invalid file path".to_string())?
         .to_string_lossy()
         .to_string();
-    let dst = state.storage.frameworks_dir().join(&fname);
+    let dst = cache_dir.join(&fname);
+    if dst.canonicalize().ok().is_some_and(|dst| src.canonicalize().is_ok_and(|src| src == dst)) {
+        return Ok(fname);
+    }
     if src.is_dir() {
         injector::copy_dir_recursive(src, &dst).map_err(|e| e.to_string())?;
     } else {
@@ -195,6 +267,11 @@ fn import_hook_framework(path: String, state: State<'_, AppState>) -> Result<Str
 #[tauri::command]
 async fn list_connected_devices() -> Result<Vec<DeviceInfo>, String> {
     devices::list_devices().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn scan_install_devices() -> devices::DeviceScan {
+    devices::scan_devices().await
 }
 
 #[tauri::command]
@@ -218,178 +295,236 @@ async fn read_device_syslog(udid: String, max_lines: Option<usize>) -> Result<Ve
         .map_err(|e| e.to_string())
 }
 
-/// Runs a batch of IPA jobs sequentially, signing each IPA once and installing to all selected devices in order.
+fn signing_inputs(storage: &Storage, options: &SigningOptions) -> (Option<VaultCertificate>, Option<VaultProfile>) {
+    let keychain_identity = options.keychain_identity.as_deref().filter(|id| !id.is_empty());
+    let cert = keychain_identity.or(options.cert_id.as_deref()).and_then(|id| {
+        let local = keychain_identity.is_none().then(|| storage.get_certificate(id)).flatten();
+        local.or_else(|| signer::list_macos_keychain_identities().into_iter().find(|c| c.id == id || c.sha1 == id))
+    });
+    let profile = options.profile_id.as_deref().and_then(|id| storage.get_profile(id));
+    (cert, profile)
+}
+
+#[tauri::command]
+async fn preflight_job(
+    ipa: IpaInfo,
+    options: SigningOptions,
+    device_udids: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<preflight::Issue>, String> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        let (cert, profile) = signing_inputs(&storage, &options);
+        preflight::check(&ipa, &options, &device_udids, cert.as_ref(), profile.as_ref())
+    }).await.map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallGuidance {
+    direct_install: bool,
+    signing_pair: Option<preflight::SigningPair>,
+}
+
+#[tauri::command]
+async fn install_guidance(
+    ipa: IpaInfo,
+    options: SigningOptions,
+    device_udids: Vec<String>,
+    suggest_pair: bool,
+    state: State<'_, AppState>,
+) -> Result<InstallGuidance, String> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        let direct_install = preflight::can_install_directly(&ipa, &device_udids);
+        let signing_pair = if suggest_pair {
+            let mut vault = storage.snapshot();
+            vault.certificates.extend(signer::list_macos_keychain_identities());
+            preflight::suggest_pair(&ipa, &options, &device_udids, &vault.certificates, &vault.profiles)
+        } else { None };
+        InstallGuidance { direct_install, signing_pair }
+    }).await.map_err(|error| error.to_string())
+}
+
+fn publish_job_result(app: &AppHandle, result: &JobResult) {
+    let failures = result.devices.iter().filter(|target| target.error.is_some()).count();
+    let (status, stage, message) = if let Some(error) = &result.error {
+        ("error", "failed", error.clone())
+    } else if failures > 0 {
+        ("error", "install", format!("Installed on {}/{} devices.", result.devices.len() - failures, result.devices.len()))
+    } else {
+        ("success", "done", "Completed successfully.".to_string())
+    };
+    emit_progress(app, &result.job_id, status, stage, 100, &message, result.output_ipa.clone());
+    emit_log(app, status, Some(&result.job_id), stage, &message);
+}
+
 #[tauri::command]
 async fn run_batch_jobs(
     jobs: Vec<BatchJobRequest>,
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<Vec<String>, String> {
-    let storage = state.storage.clone();
-    let mut outputs = Vec::new();
-
+) -> Result<Vec<JobResult>, String> {
+    let _operation = state.install_operation.try_lock().map_err(|_| "An installation is already running.")?;
+    let mut results = Vec::new();
     for job in jobs {
-        let job_id = job.job_id.clone();
-        emit_progress(
-            &app,
-            &job_id,
-            "running",
-            "prepare",
-            5,
-            "Starting job...",
-            None,
-        );
-        emit_log(
-            &app,
-            "info",
-            Some(&job_id),
-            "prepare",
-            &format!("Starting job for {}", job.ipa_path),
-        );
-
-        match execute_single_job(&job, &storage, &app).await {
-            Ok(out_path) => {
-                emit_progress(
-                    &app,
-                    &job_id,
-                    "success",
-                    "done",
-                    100,
-                    "Completed successfully",
-                    Some(out_path.clone()),
-                );
-                emit_log(
-                    &app,
-                    "success",
-                    Some(&job_id),
-                    "done",
-                    &format!("Job completed -> {}", out_path),
-                );
-                outputs.push(out_path);
-            }
-            Err(e) => {
-                let err_msg = e.to_string();
-                emit_progress(&app, &job_id, "error", "failed", 100, &err_msg, None);
-                emit_log(&app, "error", Some(&job_id), "failed", &err_msg);
+        state.install_retries.lock().unwrap().remove(&job.job_id);
+        emit_progress(&app, &job.job_id, "running", "prepare", 5, "Starting job...", None);
+        if job.options.signing_mode != SigningMode::ExportIpa {
+            for udid in &job.device_udids {
+                emit_device_progress(&app, &job.job_id, udid, DeviceProgress::Waiting);
             }
         }
+        emit_log(&app, "info", Some(&job.job_id), "prepare", &format!("Starting job for {}", job.ipa_path));
+        let result = match execute_single_job(&job, &state.storage, &app).await {
+            Ok(mut install) => {
+                install.expires_at = tokio::time::Instant::now() + std::time::Duration::from_secs(installation::RETRY_MINUTES * 60);
+                let result = install.result(job.job_id.clone());
+                if result.can_retry {
+                    let leases = state.install_retries.clone();
+                    let token = install.token;
+                    let job_id = job.job_id.clone();
+                    let expiration = install.expires_at;
+                    leases.lock().unwrap().insert(job_id.clone(), install);
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep_until(expiration).await;
+                        let mut leases = leases.lock().unwrap();
+                        if leases.get(&job_id).is_some_and(|lease| lease.token == token) {
+                            leases.remove(&job_id);
+                        }
+                    });
+                }
+                result
+            }
+            Err(e) => JobResult {
+                job_id: job.job_id, output_ipa: None, error: Some(e.to_string()),
+                devices: Vec::new(), can_retry: false, retry_until: None,
+            },
+        };
+        publish_job_result(&app, &result);
+        results.push(result);
     }
+    Ok(results)
+}
 
-    Ok(outputs)
+#[tauri::command]
+async fn retry_installation(
+    job_id: String,
+    mut device_udids: Vec<String>,
+    replace: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<JobResult, String> {
+    let _operation = state.install_operation.try_lock().map_err(|_| "An installation is already running.")?;
+    device_udids.sort_unstable();
+    device_udids.dedup();
+    let mut lease = {
+        let mut leases = state.install_retries.lock().unwrap();
+        let lease = leases.get(&job_id).ok_or("The signed IPA for retry has expired. Run Sign & Install again.")?;
+        lease.check_targets(&device_udids, replace).map_err(|e| e.to_string())?;
+        leases.remove(&job_id).unwrap()
+    };
+    let path = lease.path.clone();
+    let inspected = tokio::task::spawn_blocking(move || ipa::inspect_ipa(&path)).await;
+    let valid = matches!(inspected, Ok(Ok(ipa)) if ipa.bundle_id == lease.bundle_id && !ipa.is_encrypted);
+    if !valid {
+        return Err("The saved IPA is missing or its app identity changed. Run Sign & Install again.".into());
+    }
+    for udid in device_udids {
+        emit_progress(&app, &job_id, "running", "install", 85, &format!("Retrying {udid}..."), None);
+        let updated = attempt_device_install(&app, &job_id, &lease, None, &udid, replace).await;
+        if let Some(target) = lease.targets.iter_mut().find(|target| target.udid == udid) {
+            *target = updated;
+        }
+    }
+    let mut result = lease.result(job_id.clone());
+    let mut leases = state.install_retries.lock().unwrap();
+    if result.can_retry && lease.expires_at > tokio::time::Instant::now() {
+        leases.insert(job_id, lease);
+    } else {
+        result.can_retry = false;
+        result.retry_until = None;
+    }
+    publish_job_result(&app, &result);
+    Ok(result)
+}
+
+fn emit_device_progress(app: &AppHandle, job_id: &str, udid: &str, progress: DeviceProgress) {
+    let _ = app.emit("signstudio:device-progress", DeviceProgressEvent { job_id, udid, progress });
+}
+
+async fn attempt_device_install(
+    app: &AppHandle,
+    job_id: &str,
+    install: &RetryInstall,
+    unpacked_app: Option<&Path>,
+    udid: &str,
+    replace: bool,
+) -> DeviceResult {
+    let cb = |message: &str| emit_log(app, "info", Some(job_id), "install", message);
+    let latest = std::sync::Mutex::new(DeviceProgress::Connecting);
+    let progress = |update| {
+        *latest.lock().unwrap() = update;
+        emit_device_progress(app, job_id, udid, update);
+    };
+    let error = devices::install_to_device(
+        udid, &install.path, unpacked_app, install.upload_chunk_mb, Some(&install.bundle_id), replace, &cb, &progress,
+    ).await.err();
+    let message = error.as_ref().map(ToString::to_string);
+    if let Some(message) = &message {
+        emit_log(app, "error", Some(job_id), "install", &format!("{udid}: {message}"));
+    }
+    emit_device_progress(app, job_id, udid, if error.is_some() { DeviceProgress::Failed } else { DeviceProgress::Done });
+    DeviceResult {
+        udid: udid.to_owned(),
+        conflict: message.as_ref().is_some_and(|message| message.contains("MismatchedApplicationIdentifierEntitlement")),
+        stopped_at: error.as_ref().map(|_| *latest.lock().unwrap()),
+        verify_first: error.as_ref().is_some_and(devices::installation_outcome_uncertain),
+        error: message,
+    }
 }
 
 async fn execute_single_job(
     job: &BatchJobRequest,
     storage: &Storage,
     app: &AppHandle,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<RetryInstall> {
     let ipa_path = PathBuf::from(&job.ipa_path);
-    if !ipa_path.exists() {
-        return Err(anyhow::anyhow!("IPA file not found: {}", job.ipa_path));
+    let path = ipa_path.clone();
+    let inspected = tokio::task::spawn_blocking(move || ipa::inspect_ipa(&path)).await??;
+    let (cert, profile) = signing_inputs(storage, &job.options);
+    let issues = preflight::check(&inspected, &job.options, &job.device_udids, cert.as_ref(), profile.as_ref());
+    if !issues.is_empty() {
+        anyhow::bail!("Preflight: {}", issues.iter().map(|issue| {
+            issue.detail.as_ref().map_or_else(|| issue.code.to_owned(), |detail| format!("{}: {detail}", issue.code))
+        }).collect::<Vec<_>>().join(", "));
     }
-
-    let jid = job.job_id.clone();
-    let app_for_log = app.clone();
-    let log_cb = move |stage: &str, msg: &str| {
-        emit_log(&app_for_log, "info", Some(&jid), stage, msg);
+    let mut install = RetryInstall {
+        token: uuid::Uuid::new_v4(),
+        path: ipa_path.clone(),
+        bundle_id: inspected.bundle_id,
+        upload_chunk_mb: job.options.upload_chunk_mb,
+        targets: Vec::new(),
+        expires_at: tokio::time::Instant::now(),
+        temporary: None,
     };
-
-    // Fast path for Normal Install (already signed IPA, no modifications)
     if job.options.signing_mode == SigningMode::NormalInstall {
-        emit_progress(
-            app,
-            &job.job_id,
-            "running",
-            "install",
-            30,
-            "Installing pre-signed IPA...",
-            None,
-        );
-        if job.device_udids.is_empty() {
-            return Err(anyhow::anyhow!(
-                "Select at least one target device for Normal Install mode."
-            ));
+        for udid in &job.device_udids {
+            emit_progress(app, &job.job_id, "running", "install", 30, &format!("Installing on {udid}..."), None);
+            let result = attempt_device_install(app, &job.job_id, &install, None, udid, false).await;
+            install.targets.push(result);
         }
-        let inspected_bid = ipa::inspect_ipa(&ipa_path)
-            .ok()
-            .map(|i| i.bundle_id);
-        let total = job.device_udids.len();
-        let mut failures: Vec<String> = Vec::new();
-        for (idx, udid) in job.device_udids.iter().enumerate() {
-            let pct = 30 + (((idx + 1) * 65) / total) as u8;
-            emit_progress(
-                app,
-                &job.job_id,
-                "running",
-                "install",
-                pct,
-                &format!("Installing on device {}/{} ({})", idx + 1, total, udid),
-                None,
-            );
-            let cb = |m: &str| log_cb("install", m);
-            if let Err(e) = devices::install_to_device(
-                udid,
-                &ipa_path,
-                None,
-                job.options.upload_chunk_mb,
-                inspected_bid.as_deref(),
-                job.options.auto_replace_mismatched,
-                &cb,
-            )
-            .await
-            {
-                let msg = format!("{}: {}", udid, e);
-                emit_log(app, "error", Some(&job.job_id), "install", &msg);
-                failures.push(msg);
-            }
-        }
-        if !failures.is_empty() {
-            return Err(anyhow::anyhow!(
-                "Installed {}/{} devices. Failures: {}",
-                total - failures.len(),
-                total,
-                failures.join(" | ")
-            ));
-        }
-        return Ok(job.ipa_path.clone());
+        return Ok(install);
     }
 
-    // Resolve certificate & profile
-    let profile = job
-        .options
-        .profile_id
-        .as_deref()
-        .and_then(|id| storage.get_profile(id));
-
-    let cert = if let Some(cid) = job.options.cert_id.as_deref() {
-        storage.get_certificate(cid).or_else(|| {
-            signer::list_macos_keychain_identities()
-                .into_iter()
-                .find(|c| c.id == cid || c.sha1 == cid)
-        })
+    let installs = job.options.signing_mode != SigningMode::ExportIpa && !job.device_udids.is_empty();
+    let custom_output = job.options.output_dir.as_deref().filter(|path| !path.trim().is_empty()).map(PathBuf::from);
+    let output_dir = if installs && storage.auto_cleanup_after_install() && custom_output.is_none() {
+        install.temporary = Some(tempfile::Builder::new().prefix("signstudio-install-").tempdir()?);
+        install.temporary.as_ref().unwrap().path().to_path_buf()
     } else {
-        None
+        custom_output.unwrap_or_else(|| storage.builds_dir())
     };
-
-    // Pre-check UDID inclusion if installing with an Ad Hoc / Development profile
-    if let Some(ref prof) = profile {
-        if !prof.provisioned_devices.is_empty() && job.options.signing_mode != SigningMode::ExportIpa {
-            for udid in &job.device_udids {
-                if !prof.provisioned_devices.iter().any(|d| d.eq_ignore_ascii_case(udid)) {
-                    emit_log(
-                        app,
-                        "warn",
-                        Some(&job.job_id),
-                        "preflight",
-                        &format!(
-                            "Warning: Device UDID {} is not listed in profile '{}' — iOS may reject installation unless added.",
-                            udid, prof.name
-                        ),
-                    );
-                }
-            }
-        }
-    }
 
     // Run blocking unpack / patch / inject / sign / package work on Tokio blocking thread pool
     let work_dir = tempfile::tempdir()?;
@@ -399,7 +534,6 @@ async fn execute_single_job(
     let cert_clone = cert.clone();
     let profile_clone = profile.clone();
     let fw_dir = storage.frameworks_dir();
-    let builds_dir = storage.builds_dir();
     let app_clone = app.clone();
     let jid_clone = job.job_id.clone();
 
@@ -456,31 +590,23 @@ async fn execute_single_job(
         )?;
 
         emit_progress(&app_clone, &jid_clone, "running", "package", 78, "Packaging signed IPA...", None);
-        let out_dir = options
-            .output_dir
-            .as_ref()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or(builds_dir);
-        fs::create_dir_all(&out_dir)?;
-
-        let raw_stem = ipa_clone
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "SignedApp".into());
-        let stem = raw_stem
-            .strip_suffix("_Signed")
-            .or_else(|| raw_stem.strip_suffix("_AdHoc"))
-            .unwrap_or(&raw_stem);
-        let suffix = match options.signing_mode {
-            SigningMode::AdHocSign => "AdHoc",
-            _ => "Signed",
+        fs::create_dir_all(&output_dir)?;
+        let raw_stem = ipa_clone.file_stem().and_then(|stem| stem.to_str()).unwrap_or("SignedApp");
+        let stem = raw_stem.strip_suffix("_Signed").or_else(|| raw_stem.strip_suffix("_AdHoc")).unwrap_or(raw_stem);
+        let suffix = if options.signing_mode == SigningMode::AdHocSign { "AdHoc" } else { "Signed" };
+        // Write in the output directory and claim the name without overwriting any existing file.
+        let staging = tempfile::NamedTempFile::new_in(&output_dir)?.into_temp_path();
+        ipa::package_ipa(&work_path, &staging)?;
+        let preferred = output_dir.join(format!("{stem}_{suffix}.ipa"));
+        let out_ipa = match staging.persist_noclobber(&preferred) {
+            Ok(_) => preferred,
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let unique = output_dir.join(format!("{stem}_{suffix}_{}.ipa", uuid::Uuid::new_v4()));
+                e.path.persist_noclobber(&unique).map_err(|e| e.error)?;
+                unique
+            }
+            Err(e) => return Err(e.error.into()),
         };
-        let mut out_ipa = out_dir.join(format!("{}_{}.ipa", stem, suffix));
-        if out_ipa == ipa_clone {
-            out_ipa = out_dir.join(format!("{}_{}_{}.ipa", stem, suffix, Utc::now().format("%H%M%S")));
-        }
-        ipa::package_ipa(&work_path, &out_ipa)?;
         emit_log(
             &app_clone,
             "success",
@@ -493,108 +619,58 @@ async fn execute_single_job(
     })
     .await??;
 
-    // Install sequentially across all selected target devices (unless ExportIpa mode)
-    let mut install_error: Option<anyhow::Error> = None;
-    if job.options.signing_mode != SigningMode::ExportIpa && !job.device_udids.is_empty() {
+    install.path = signed_ipa_path;
+    install.bundle_id = final_bundle_id;
+    if installs {
         let total = job.device_udids.len();
-        let mut failures: Vec<String> = Vec::new();
         for (idx, udid) in job.device_udids.iter().enumerate() {
-            let pct = 80 + (((idx + 1) * 18) / total) as u8;
-            emit_progress(
-                app,
-                &job.job_id,
-                "running",
-                "install",
-                pct,
-                &format!("Installing to device {}/{} ({})...", idx + 1, total, udid),
-                Some(signed_ipa_path.to_string_lossy().to_string()),
-            );
-            let cb = |m: &str| log_cb("install", m);
-            if let Err(e) = devices::install_to_device(
-                udid,
-                &signed_ipa_path,
-                Some(&unpacked_app_path),
-                job.options.upload_chunk_mb,
-                Some(&final_bundle_id),
-                job.options.auto_replace_mismatched,
-                &cb,
-            )
-            .await
-            {
-                let msg = format!("{}: {}", udid, e);
-                emit_log(app, "error", Some(&job.job_id), "install", &msg);
-                failures.push(msg);
-            }
-        }
-        if !failures.is_empty() {
-            install_error = Some(anyhow::anyhow!(
-                "Installed {}/{} devices. Failures: {}",
-                total - failures.len(),
-                total,
-                failures.join(" | ")
-            ));
+            emit_progress(app, &job.job_id, "running", "install", 80 + ((idx * 18) / total) as u8,
+                &format!("Installing on device {}/{} ({udid})...", idx + 1, total), None);
+            let result = attempt_device_install(app, &job.job_id, &install, Some(&unpacked_app_path), udid, false).await;
+            install.targets.push(result);
         }
     }
-
-    // Auto-cleanup temporary signed IPA after install when enabled (never deletes ExportIpa or custom outputDir files)
-    let has_custom_out_dir = job
-        .options
-        .output_dir
-        .as_ref()
-        .is_some_and(|s| !s.trim().is_empty());
-    let should_auto_clean = storage.auto_cleanup_after_install()
-        && job.options.signing_mode != SigningMode::ExportIpa
-        && !job.device_udids.is_empty()
-        && !has_custom_out_dir;
-
-    if should_auto_clean && signed_ipa_path.exists() {
-        if fs::remove_file(&signed_ipa_path).is_ok() {
-            emit_log(
-                app,
-                "info",
-                Some(&job.job_id),
-                "cleanup",
-                "Cleaned up temporary signed IPA from builds cache.",
-            );
-        }
-    }
-
-    if let Some(err) = install_error {
-        return Err(err);
-    }
-
-    Ok(signed_ipa_path.to_string_lossy().to_string())
+    Ok(install)
 }
 
 // === App Store Connect API (.p8) Commands ===
 
 #[tauri::command]
-fn save_asc_config(
+async fn save_asc_config(
     issuer_id: String,
     key_id: String,
     private_key_path: String,
     team_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<AscConfig, String> {
-    let src = Path::new(&private_key_path);
-    if !src.exists() {
-        return Err(format!(".p8 key file not found: {}", private_key_path));
+    let issuer_id = issuer_id.trim();
+    if uuid::Uuid::parse_str(issuer_id).is_err() {
+        return Err("App Store Connect Issuer ID must be a UUID.".into());
     }
-    let dst = state.storage.keys_dir().join(format!("AuthKey_{}.p8", key_id.trim()));
-    if src != dst {
-        fs::copy(src, &dst).map_err(|e| e.to_string())?;
+    let key_id = key_id.trim();
+    if key_id.len() != 10 || !key_id.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        return Err("App Store Connect Key ID must contain 10 letters or digits.".into());
     }
+    let _operation = state.apple_setup.try_lock().map_err(|_| "Apple setup is already running.")?;
+    let pem = apple_api::read_key_file(Path::new(&private_key_path)).map_err(|e| e.to_string())?;
+    let credential = format!("asc:{}", uuid::Uuid::new_v4());
     let cfg = AscConfig {
-        issuer_id: issuer_id.trim().to_string(),
-        key_id: key_id.trim().to_string(),
-        private_key_path: dst.to_string_lossy().to_string(),
+        issuer_id: issuer_id.to_string(),
+        key_id: key_id.to_ascii_uppercase(),
+        private_key_path: String::new(),
         team_id: team_id.filter(|s| !s.trim().is_empty()),
+        key_credential: Some(credential.clone()),
     };
-    state
-        .storage
-        .set_asc_config(Some(cfg.clone()))
-        .map_err(|e| e.to_string())?;
-    Ok(cfg)
+    apple_api::verify_credentials(&cfg, &pem).await.map_err(|e| e.to_string())?;
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        credentials::write(&credential, &pem)?;
+        if let Err(error) = storage.set_asc_config(Some(cfg.clone())) {
+            let _ = credentials::remove(&credential);
+            return Err(error);
+        }
+        Ok(cfg)
+    }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -659,6 +735,112 @@ async fn asc_create_push_profile(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn asc_prepare_signing(
+    request: PrepareAppleSigningRequest,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PreparedAppleSigning, String> {
+    let _operation = state.apple_setup.try_lock().map_err(|_| "Apple setup is already running.")?;
+    let config = state.storage.get_asc_config().ok_or("Connect App Store Connect with a Team Key first.")?;
+    prepare_apple_signing(request, &config, &state.storage, &app).await.map_err(|e| e.to_string())
+}
+
+async fn prepare_apple_signing(
+    request: PrepareAppleSigningRequest,
+    config: &AscConfig,
+    storage: &Storage,
+    app: &AppHandle,
+) -> anyhow::Result<PreparedAppleSigning> {
+    use anyhow::{ensure, Context};
+    use sha1::{Digest, Sha1};
+    ensure!(ipa::is_valid_bundle_id(&request.bundle_id), "Enter an explicit Bundle ID registered to your team.");
+    ensure!(!request.device_udids.is_empty(), "Select at least one iPhone or iPad.");
+    let (registered, remote_certs) = tokio::try_join!(
+        apple_api::list_asc_devices(config),
+        apple_api::list_asc_certificates(config),
+    )?;
+    let mut device_ids = Vec::new();
+    let mut missing = Vec::new();
+    for udid in &request.device_udids {
+        if let Some(device) = registered.iter().find(|device| device.udid.eq_ignore_ascii_case(udid)) {
+            ensure!(device.status == "ENABLED", "Enable '{}' in Apple Developer before generating a profile.", device.name);
+            if !device_ids.contains(&device.id) {
+                device_ids.push(device.id.clone());
+            }
+        } else if !missing.contains(&udid) {
+            missing.push(udid);
+        }
+    }
+    ensure!(missing.is_empty() || request.register_missing,
+        "Some selected devices are unregistered. Allow registration for these devices and retry.");
+    let connected = if missing.is_empty() { Vec::new() } else { devices::list_devices().await? };
+    let missing = missing.into_iter().map(|udid| {
+        connected.iter().find(|device| device.udid.eq_ignore_ascii_case(udid))
+            .with_context(|| format!("Reconnect the selected device {udid} before registering it."))
+    }).collect::<anyhow::Result<Vec<_>>>()?;
+
+    let storage_certificates = storage.snapshot().certificates;
+    let native = tokio::task::spawn_blocking(signer::list_macos_keychain_identities).await?;
+    let mut local: Vec<_> = storage_certificates.into_iter().chain(native).collect();
+    local.sort_by_key(|c| request.preferred_cert_id.as_deref() != Some(c.id.as_str()));
+    let existing = local.iter().find_map(|certificate| {
+        if certificate.days_left < 0 || certificate.cert_type != "Distribution" {
+            return None;
+        }
+        if certificate.source != "keychain" && !Path::new(&certificate.p12_path).is_file() {
+            return None;
+        }
+        let matched = remote_certs.iter().filter(|remote| apple_api::is_distribution(remote)).find(|remote| {
+            if certificate.source == "keychain" {
+                remote.certificate_content.as_ref().is_some_and(|der| certificate.sha1.eq_ignore_ascii_case(&hex::encode_upper(Sha1::digest(der))))
+            } else {
+                !certificate.fingerprint_sha256.is_empty() && certificate.fingerprint_sha256.eq_ignore_ascii_case(&remote.fingerprint_sha256)
+            }
+        })?;
+        Some((certificate.clone(), matched.id.clone()))
+    });
+    let (certificate, certificate_id) = if let Some(existing) = existing {
+        existing
+    } else {
+        ensure!(request.create_certificate,
+            "No usable local distribution identity matches this team. Import a matching .p12 or allow SignStudio to create a certificate.");
+        let (remote, key_id) = apple_api::get_or_create_distribution_certificate(config, &remote_certs).await?;
+        let bytes = remote.certificate_content.context("Apple response has no certificate data")?;
+        let certificate = x509_certificate::CapturedX509Certificate::from_der(bytes.as_slice())?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let path = storage.certs_dir().join(format!("{id}.cer"));
+        let mut record = signer::inspect_certificate(&certificate, &path, Some(id), "apple_api")?;
+        record.name = record.common_name.clone();
+        record.key_credential = Some(key_id);
+        fs::write(&path, bytes)?;
+        match storage.add_certificate(record) {
+            Ok(stored) => (stored, remote.id),
+            Err(e) => {
+                storage.remove_managed_file(&path, &storage.certs_dir());
+                return Err(e);
+            }
+        }
+    };
+
+    for device in missing {
+        device_ids.push(apple_api::register_asc_device(config, &device.name, &device.udid).await?.id);
+    }
+    let profile_request = CreatePushProfileRequest {
+        app_name: request.app_name, bundle_id: request.bundle_id, certificate_id, device_ids,
+        app_group_id: String::new(), enable_push: request.enable_push, enable_communication: false,
+        enable_time_sensitive: false,
+    };
+    let log = |message: &str| emit_log(app, "info", None, "apple-api", message);
+    let profile = apple_api::create_push_adhoc_profile(config, &profile_request, &storage.profiles_dir(), &log).await?;
+    ensure!(profile.certificate_fingerprints.iter().any(|hash| {
+        hash.eq_ignore_ascii_case(&certificate.fingerprint_sha256)
+            || certificate.source == "keychain" && hash.eq_ignore_ascii_case(&certificate.sha1)
+    }), "Apple returned a profile for a different signing certificate.");
+    let profile = storage.add_profile(profile)?;
+    Ok(PreparedAppleSigning { certificate, profile })
+}
+
 // === GitHub IPA Builder & AltStore Sources ===
 
 #[tauri::command]
@@ -679,6 +861,7 @@ fn set_auto_cleanup(enabled: bool, state: State<'_, AppState>) -> Result<(), Str
 
 #[tauri::command]
 fn clear_cache_dirs(state: State<'_, AppState>) -> Result<u64, String> {
+    let _operation = state.install_operation.try_lock().map_err(|_| "An installation is already running.")?;
     let dirs = [state.storage.builds_dir(), state.storage.downloads_dir()];
     let mut freed = 0u64;
     for dir in dirs {
@@ -829,7 +1012,12 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .manage(AppState { storage })
+        .manage(AppState {
+            storage,
+            apple_setup: tokio::sync::Mutex::new(()),
+            install_operation: tokio::sync::Mutex::new(()),
+            install_retries: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        })
         .invoke_handler(tauri::generate_handler![
             get_platform_info,
             get_database,
@@ -842,16 +1030,22 @@ pub fn run() {
             save_preset,
             remove_preset,
             import_hook_framework,
+            inspect_tweak_runtime,
             list_connected_devices,
+            scan_install_devices,
             list_device_apps,
             uninstall_device_app,
             read_device_syslog,
+            preflight_job,
+            install_guidance,
             run_batch_jobs,
+            retry_installation,
             save_asc_config,
             asc_list_devices,
             asc_register_device,
             asc_list_certificates,
             asc_create_push_profile,
+            asc_prepare_signing,
             save_github_token,
             set_auto_cleanup,
             clear_cache_dirs,
@@ -980,6 +1174,11 @@ mod tests {
 
     #[test]
     fn test_signing_preflight_validation_edge_cases() {
+        let scratch = tempfile::tempdir().unwrap();
+        let cert_path = scratch.path().join("fixture.p12");
+        let profile_path = scratch.path().join("fixture.mobileprovision");
+        fs::write(&cert_path, b"certificate fixture").unwrap();
+        fs::write(&profile_path, b"profile fixture").unwrap();
         let valid_cert = VaultCertificate {
             id: "c1".into(),
             name: "Dist".into(),
@@ -988,8 +1187,10 @@ mod tests {
             cert_type: "Distribution".into(),
             expires_at: "2030-01-01T00:00:00Z".into(),
             days_left: 300,
-            p12_path: String::new(),
-            password: String::new(),
+            p12_path: cert_path.to_string_lossy().into_owned(),
+            legacy_password: None,
+            key_credential: None,
+            fingerprint_sha256: "ABC".into(),
             sha1: "ABC".into(),
             source: "p12".into(),
         };
@@ -997,7 +1198,7 @@ mod tests {
             id: "p1".into(),
             name: "AdHoc".into(),
             uuid: "u1".into(),
-            file_path: String::new(),
+            file_path: profile_path.to_string_lossy().into_owned(),
             team_id: "TEAM123456".into(),
             team_name: "Test".into(),
             app_id: "TEAM123456.com.test.app".into(),
@@ -1010,11 +1211,83 @@ mod tests {
             time_sensitive_notifications: true,
             get_task_allow: false,
             provisioned_devices: vec!["UDID1".into()],
+            certificate_fingerprints: vec!["ABC".into()],
             expires_at: "2030-01-01T00:00:00Z".into(),
             days_left: 300,
         };
 
         assert!(signer::validate_signing_pair(Some(&valid_cert), &valid_prof).is_ok());
+
+        let ipa: IpaInfo = serde_json::from_value(serde_json::json!({
+            "path":"fixture.ipa", "fileName":"fixture.ipa", "fileSize":1, "appName":"Fixture", "displayName":"Fixture",
+            "bundleId":"com.test.app", "version":"1", "buildNumber":"1", "minIosVersion":"16.0",
+            "executableName":"Fixture", "iconBase64":null, "isEncrypted":false, "hasWatchApp":false,
+            "fileSharingEnabled":false, "supportedDevices":[], "plugins":[], "dylibs":[]
+        })).unwrap();
+        let mut options: SigningOptions = serde_json::from_value(serde_json::json!({
+            "signingMode":"certificate_sign", "bundleIdMode":"preserve_original", "enableFileSharing":false,
+            "removeSupportedDevices":false, "removeWatchApp":false, "keepPlugins":[], "keepAllPlugins":false,
+            "fixKeychainGroups":false, "ignorePreflightErrors":true, "tweaks":[], "hookFramework":"none",
+            "sideloadSpoofer":false, "uploadChunkMb":4
+        })).unwrap();
+        assert!(preflight::check(&ipa, &options, &["udid1".into()], Some(&valid_cert), Some(&valid_prof)).is_empty());
+        let mut wildcard_profile = valid_prof.clone();
+        wildcard_profile.id = "wildcard".into();
+        wildcard_profile.bundle_id_pattern = "com.test.*".into();
+        wildcard_profile.is_wildcard = true;
+        let pair = preflight::suggest_pair(
+            &ipa, &options, &["udid1".into()], std::slice::from_ref(&valid_cert),
+            &[wildcard_profile, valid_prof.clone()],
+        ).unwrap();
+        assert_eq!((pair.cert_id.as_str(), pair.profile_id.as_str()), ("c1", "p1"));
+        assert!(preflight::suggest_pair(
+            &ipa, &options, &["other".into()], std::slice::from_ref(&valid_cert),
+            std::slice::from_ref(&valid_prof),
+        ).is_none());
+        let mut wrong_profile = valid_prof.clone();
+        wrong_profile.certificate_fingerprints = vec!["different".into()];
+        wrong_profile.bundle_id_pattern = "com.example.*".into();
+        let codes: Vec<_> = preflight::check(&ipa, &options, &["missing".into()], Some(&valid_cert), Some(&wrong_profile))
+            .into_iter().map(|issue| issue.code).collect();
+        assert_eq!(codes, ["profile_bundle", "profile_cert", "profile_device"]);
+        options.signing_mode = SigningMode::ExportIpa;
+        assert!(preflight::check(&ipa, &options, &["missing".into()], Some(&valid_cert), Some(&valid_prof)).is_empty());
+        assert!(preflight::matches_bundle("com.test.*", "com.test.app"));
+        assert!(!preflight::matches_bundle("com.test.*", "com.test2.app"));
+        assert!(!preflight::matches_bundle("com.test.*", "com.test"));
+        options.signing_mode = SigningMode::NormalInstall;
+        assert!(preflight::check(&ipa, &options, &["other".into()], None, None).is_empty());
+
+        let target = ["udid1".into()];
+        let mut signed_ipa = ipa.clone();
+        assert!(!preflight::can_install_directly(&signed_ipa, &target));
+        signed_ipa.embedded_profile = Some(EmbeddedInstallProfile {
+            bundle_id_pattern: valid_prof.bundle_id_pattern.clone(),
+            profile_type: valid_prof.profile_type.clone(),
+            provisioned_devices: valid_prof.provisioned_devices.clone(),
+            expires_at: valid_prof.expires_at.clone(),
+        });
+        assert!(preflight::can_install_directly(&signed_ipa, &target));
+        assert!(!preflight::can_install_directly(&signed_ipa, &[]));
+        assert!(!preflight::can_install_directly(&signed_ipa, &["UDID1".into(), "other".into()]));
+        let mut embedded = signed_ipa.embedded_profile.clone().unwrap();
+        embedded.profile_type = "App Store".into();
+        signed_ipa.embedded_profile = Some(embedded.clone());
+        assert!(!preflight::can_install_directly(&signed_ipa, &target));
+        embedded.profile_type = "Enterprise".into();
+        embedded.provisioned_devices.clear();
+        signed_ipa.embedded_profile = Some(embedded.clone());
+        assert!(preflight::can_install_directly(&signed_ipa, &target));
+        signed_ipa.is_encrypted = true;
+        assert!(!preflight::can_install_directly(&signed_ipa, &target));
+        signed_ipa.is_encrypted = false;
+        embedded.bundle_id_pattern = "com.other.*".into();
+        signed_ipa.embedded_profile = Some(embedded.clone());
+        assert!(!preflight::can_install_directly(&signed_ipa, &target));
+        embedded.bundle_id_pattern = "com.test.*".into();
+        embedded.expires_at = "2001-01-01T00:00:00Z".into();
+        signed_ipa.embedded_profile = Some(embedded);
+        assert!(!preflight::can_install_directly(&signed_ipa, &target));
 
         // Expired profile
         let mut expired_prof = valid_prof.clone();
@@ -1054,6 +1327,31 @@ mod tests {
             github_builder::sanitize_filename("../../evil:name?.ipa", "fallback.ipa"),
             "evil_name_.ipa"
         );
+    }
+
+    #[test]
+    fn test_runtime_zip_installs_nested_framework_and_preserves_existing_cache() {
+        use std::io::Write;
+        use zip::{write::SimpleFileOptions, ZipWriter};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("frameworks");
+        fs::create_dir(&cache).unwrap();
+        let archive_path = tmp.path().join("Runtime.zip");
+        let mut binary = [0u8; 32];
+        binary[..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        binary[4..8].copy_from_slice(&goblin::mach::constants::cputype::CPU_TYPE_ARM64.to_le_bytes());
+        binary[12..16].copy_from_slice(&goblin::mach::header::MH_DYLIB.to_le_bytes());
+        let mut zip = ZipWriter::new(fs::File::create(&archive_path).unwrap());
+        zip.start_file("Runtime/ElleKit.framework/ElleKit", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&binary).unwrap();
+        zip.finish().unwrap();
+
+        assert_eq!(injector::import_runtime_zip(&archive_path, &cache).unwrap(), "ElleKit.framework");
+        assert!(injector::import_runtime_zip(&archive_path, &cache).is_err());
+        assert_eq!(fs::read(cache.join("ElleKit.framework/ElleKit")).unwrap(), binary);
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
     }
 
     #[test]
@@ -1132,6 +1430,16 @@ mod tests {
             name: "SampleTweak.deb".into(),
             kind: "deb".into(),
         };
+        assert!(injector::inspect_tweak_runtime(std::slice::from_ref(&tweak_item)).unwrap());
+
+        let independent_path = tmp.path().join("Independent.dylib");
+        let mut independent = make_macho64();
+        independent[610..637].copy_from_slice(b"/usr/lib/libsubstrate.dylib");
+        fs::write(&independent_path, independent).unwrap();
+        assert!(!injector::inspect_tweak_runtime(&[TweakItem {
+            path: independent_path.to_string_lossy().into_owned(),
+            name: "Independent.dylib".into(), kind: "dylib".into(),
+        }]).unwrap());
 
         let res = injector::inject_tweaks(
             &app_dir,

@@ -25,4 +25,3 @@ crates without modifying their source.
 - [option-ext 0.2.0](https://crates.io/api/v1/crates/option-ext/0.2.0/download)
 - [selectors 0.41.0](https://crates.io/api/v1/crates/selectors/0.41.0/download)
 - [x509-certificate 0.24.0](https://crates.io/api/v1/crates/x509-certificate/0.24.0/download)
-- [x509-certificate 0.25.0](https://crates.io/api/v1/crates/x509-certificate/0.25.0/download)

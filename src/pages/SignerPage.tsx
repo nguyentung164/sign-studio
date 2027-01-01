@@ -1,13 +1,15 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Bookmark,
   CheckCheck,
   Cpu,
+  Download,
   FilePlus2,
   FolderOpen,
   Image as ImageIcon,
   Layers,
+  Loader2,
   Package,
   Plus,
   Sparkles,
@@ -20,7 +22,8 @@ import {
   TonalSlider,
   TonalSwitch,
 } from "../components/FormControls";
-import { formatBytes, pickFiles } from "../lib/api";
+import { SigningReadiness, type SigningReadinessProps } from "../components/SigningReadiness";
+import { api, formatBytes, pickFiles } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import type {
   AppPreset,
@@ -47,6 +50,9 @@ interface SignerPageProps {
   presets: AppPreset[];
   cachedFrameworks: string[];
   isRunning: boolean;
+  readiness: SigningReadinessProps;
+  onRefreshFrameworks: () => Promise<void>;
+  onNotify: (msg: string, type?: "success" | "error") => void;
   onSavePreset: (name: string, matchBundleId: string, options: SigningOptions) => Promise<void>;
 }
 
@@ -64,12 +70,35 @@ export const SignerPage: React.FC<SignerPageProps> = ({
   presets,
   cachedFrameworks,
   isRunning,
+  readiness,
+  onRefreshFrameworks,
+  onNotify,
   onSavePreset,
 }) => {
   const { lang, t } = useI18n();
+  const [advanced, setAdvanced] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<"signing" | "tweaks" | "patcher">("signing");
   const [presetNameInput, setPresetNameInput] = useState("");
   const [showPresetModal, setShowPresetModal] = useState(false);
+  const [installingFramework, setInstallingFramework] = useState(false);
+
+  const handleInstallFramework = async () => {
+    setInstallingFramework(true);
+    try {
+      const [path] = await pickFiles({
+        title: t("hook_install_zip"),
+        filters: [{ name: "ZIP", extensions: ["zip"] }],
+      });
+      if (!path) return;
+      const name = await api.importHookFramework(path);
+      await onRefreshFrameworks();
+      onNotify(`${t("hook_installed")} ${name}`, "success");
+    } catch (e: unknown) {
+      onNotify(String(e), "error");
+    } finally {
+      setInstallingFramework(false);
+    }
+  };
 
   const selectedItem = useMemo(
     () => queue.find((q) => q.jobId === selectedJobId) ?? queue[0] ?? null,
@@ -91,88 +120,20 @@ export const SignerPage: React.FC<SignerPageProps> = ({
     [queue]
   );
 
-  // Live preflight diagnostics for the selected IPA
-  const preflightWarnings = useMemo(() => {
-    if (!selectedItem) return [] as string[];
-    const warnings: string[] = [];
-    const mode = selectedItem.options.signingMode;
-    const needsCert = mode === "certificate_sign" || mode === "export_ipa";
-
-    if (selectedItem.ipa.isEncrypted) {
-      warnings.push(
-        lang === "vi"
-          ? "IPA này vẫn bị mã hóa FairPlay (chưa decrypt) — cài lên máy sẽ bị văng ngay khi mở."
-          : "This IPA is FairPlay encrypted — sideloaded app will crash immediately on launch."
-      );
-    }
-
-    if (needsCert) {
-      if (selectedProfile && selectedProfile.expiresAt && selectedProfile.daysLeft < 0) {
-        warnings.push(
-          lang === "vi"
-            ? `Hồ sơ cấp phép "${selectedProfile.name}" đã hết hạn ${-selectedProfile.daysLeft} ngày.`
-            : `Provisioning profile "${selectedProfile.name}" expired ${-selectedProfile.daysLeft} day(s) ago.`
-        );
-      }
-      if (selectedProfile && selectedProfile.profileType === "App Store") {
-        warnings.push(
-          lang === "vi"
-            ? "Profile loại App Store không thể cài sideload — hãy chọn profile Ad Hoc hoặc Development."
-            : "App Store profiles cannot be sideloaded — select an Ad Hoc or Development profile."
-        );
-      }
-      if (selectedCert && selectedCert.expiresAt && selectedCert.daysLeft < 0) {
-        warnings.push(
-          lang === "vi"
-            ? `Chứng chỉ ký "${selectedCert.commonName}" đã hết hạn.`
-            : `Signing certificate "${selectedCert.commonName}" has expired.`
-        );
-      }
-      if (
-        selectedCert &&
-        selectedProfile &&
-        selectedCert.teamId &&
-        selectedProfile.teamId &&
-        selectedCert.teamId !== selectedProfile.teamId
-      ) {
-        warnings.push(
-          lang === "vi"
-            ? `Lệch Team ID: Chứng chỉ (${selectedCert.teamId}) khác Profile (${selectedProfile.teamId}).`
-            : `Team ID mismatch: Certificate (${selectedCert.teamId}) vs Profile (${selectedProfile.teamId}).`
-        );
-      }
-      if (
-        selectedCert &&
-        selectedProfile &&
-        ((selectedProfile.profileType === "Development" &&
-          selectedCert.certType === "Distribution") ||
-          ((selectedProfile.profileType === "Ad Hoc" ||
-            selectedProfile.profileType === "Enterprise") &&
-            selectedCert.certType === "Development"))
-      ) {
-        warnings.push(
-          lang === "vi"
-            ? `Lệch loại chứng chỉ: Profile ${selectedProfile.profileType} không khớp với chứng chỉ ${selectedCert.certType}.`
-            : `Type mismatch: ${selectedProfile.profileType} profile does not match ${selectedCert.certType} certificate.`
-        );
-      }
-    }
-
-    if (selectedItem.options.bundleIdMode === "custom") {
-      const bid = (selectedItem.options.customBundleId ?? "").trim();
-      if (
-        !bid ||
-        !/^[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*(?:\.[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*)+$/.test(bid)
-      ) {
-        warnings.push(
-          lang === "vi"
-            ? "Bundle ID tùy chỉnh chưa hợp lệ — hãy nhập đúng định dạng (vd: com.tenban.app)."
-            : "Custom Bundle ID is empty or invalid — use reverse-DNS format (e.g. com.example.app)."
-        );
-      }
-    }
-    return warnings;
-  }, [selectedItem, selectedProfile, selectedCert, lang]);
+  const tweaks = selectedItem?.options.tweaks;
+  const [runtimeNeeded, setRuntimeNeeded] = useState(false);
+  const [runtimeError, setRuntimeError] = useState<string | null>(null);
+  useEffect(() => {
+    setRuntimeNeeded(false);
+    setRuntimeError(null);
+    if (!advanced || inspectorTab !== "tweaks" || !tweaks?.length) return;
+    let current = true;
+    void api.inspectTweakRuntime(tweaks).then(
+      (needed) => { if (current) setRuntimeNeeded(needed); },
+      (error: unknown) => { if (current) setRuntimeError(String(error)); },
+    );
+    return () => { current = false; };
+  }, [tweaks, inspectorTab, advanced]);
 
   const matchedPresetCount = useMemo(
     () => queue.filter((q) => presets.some((p) => p.matchBundleId === q.ipa.bundleId)).length,
@@ -278,6 +239,13 @@ export const SignerPage: React.FC<SignerPageProps> = ({
 
   const currentModeObj = signingModes.find((m) => m.id === selectedItem?.options.signingMode);
   const currentHookObj = hookFrameworks.find((h) => h.id === selectedItem?.options.hookFramework);
+  const runtimeNames = currentHookObj?.id === "cydia_substrate" ? "CydiaSubstrate.framework"
+    : currentHookObj?.id === "substitute" ? "Substitute.framework / CydiaSubstrate.framework"
+    : "ElleKit.framework / CydiaSubstrate.framework";
+  const hasRuntime = cachedFrameworks.includes("CydiaSubstrate.framework") ||
+    (currentHookObj?.id === "substitute"
+      ? cachedFrameworks.includes("Substitute.framework")
+      : currentHookObj?.id !== "cydia_substrate" && cachedFrameworks.includes("ElleKit.framework"));
 
   return (
     <div className="h-full grid grid-cols-[260px_minmax(0,1fr)] gap-3 px-3.5 pb-3 overflow-hidden">
@@ -474,8 +442,8 @@ export const SignerPage: React.FC<SignerPageProps> = ({
             <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-indigo-500/20 to-sky-500/20 flex items-center justify-center mb-4 shadow-xl shadow-indigo-500/10">
               <Sparkles className="w-8 h-8 text-indigo-300" />
             </div>
-            <h3 className="text-base font-bold text-white">{t("ready_title")}</h3>
-            <p className="text-xs text-slate-400 mt-2 leading-relaxed">{t("ready_desc")}</p>
+            <h3 className="text-base font-bold text-white">{t("guide_first_install")}</h3>
+            <p className="text-xs text-slate-400 mt-2 leading-relaxed">{t("guide_first_desc")}</p>
             <button
               onClick={handleBrowseIpas}
               className="mt-5 px-4 py-2.5 rounded-xl bg-gradient-to-r from-indigo-500 to-sky-500 hover:brightness-110 text-white text-xs font-semibold flex items-center gap-2 transition-all shadow-lg shadow-indigo-500/25 cursor-pointer"
@@ -486,11 +454,18 @@ export const SignerPage: React.FC<SignerPageProps> = ({
           </div>
         ) : (
           <div className="max-w-5xl mx-auto space-y-4">
-            {/* Compact 1-Row Hero App Header */}
+            <div className="flex items-center justify-between gap-3">
+              <h3 className="text-xs font-semibold text-slate-100"><span className="mr-2 text-indigo-300">1.</span>{" "}{t("guide_ipa")}</h3>
+              <button type="button" onClick={() => setAdvanced((open) => !open)} aria-expanded={advanced}
+                className="rounded-lg bg-[#202534] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-[#2b3345] cursor-pointer">
+                {t(advanced ? "guide_hide_advanced" : "guide_advanced")}
+              </button>
+            </div>
             <div className="flex items-center justify-between gap-4 flex-wrap">
               <div className="flex items-center gap-3.5 min-w-0 flex-1">
                 <button
-                  onClick={handlePickCustomIcon}
+                  onClick={advanced ? handlePickCustomIcon : undefined}
+                  disabled={!advanced || isRunning}
                   title={t("change_icon")}
                   className="relative group shrink-0 cursor-pointer"
                 >
@@ -518,7 +493,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                     <span className="px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-white/[0.06] text-slate-300">
                       v{selectedItem.ipa.version} · iOS {selectedItem.ipa.minIosVersion}+
                     </span>
-                    {selectedItem.ipa.isEncrypted ? (
+                    {advanced && (selectedItem.ipa.isEncrypted ? (
                       <span className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-rose-500/18 text-rose-300">
                         {t("encrypted_warn")}
                       </span>
@@ -526,8 +501,8 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                       <span className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-emerald-500/15 text-emerald-300">
                         {t("decrypted_ok")}
                       </span>
-                    )}
-                    {selectedItem.options.customIconPath && (
+                    ))}
+                    {advanced && selectedItem.options.customIconPath && (
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-indigo-500/20 text-indigo-200">
                         Icon: {selectedItem.options.customIconPath.split(/[\\/]/).pop()}
                         <button
@@ -543,13 +518,13 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                     )}
                   </div>
                   <p className="text-[11px] text-slate-400 font-mono mt-0.5 truncate">
-                    {selectedItem.ipa.bundleId} · {selectedItem.ipa.path}
+                    {advanced ? `${selectedItem.ipa.bundleId} · ${selectedItem.ipa.path}` : selectedItem.ipa.fileName}
                   </p>
                 </div>
               </div>
 
               {/* Preset Controls */}
-              <div className="flex items-center gap-2 shrink-0">
+              {advanced && <div className="flex items-center gap-2 shrink-0">
                 {presets.length > 0 && (
                   <TonalSelect
                     value=""
@@ -594,11 +569,13 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                     {t("apply_all")}
                   </button>
                 )}
-              </div>
+              </div>}
             </div>
 
+            <SigningReadiness key={selectedItem.jobId} item={selectedItem} {...readiness} />
+
             {/* Inline Save Preset Drawer */}
-            {showPresetModal && (
+            {advanced && showPresetModal && (
               <div className="p-3 rounded-xl bg-indigo-500/12 flex items-center gap-2.5">
                 <input
                   type="text"
@@ -623,7 +600,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
             )}
 
             {/* Borderless Segmented Sub-tabs */}
-            <div className="flex items-center justify-between gap-2 flex-wrap">
+            {advanced && <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#0b0d12]">
                 {[
                   { id: "signing", label: t("tab_signing") },
@@ -652,22 +629,10 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                   );
                 })}
               </div>
-            </div>
-
-            {/* Live Preflight Warnings Banner */}
-            {preflightWarnings.length > 0 && (
-              <div className="p-3 rounded-xl bg-amber-500/12 space-y-1">
-                {preflightWarnings.map((w, i) => (
-                  <div key={i} className="flex items-start gap-2 text-xs text-amber-200">
-                    <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-                    <span>{w}</span>
-                  </div>
-                ))}
-              </div>
-            )}
+            </div>}
 
             {/* TAB 1: SIGNING & IDENTITY — Fits above the fold with zero scroll! */}
-            {inspectorTab === "signing" && (
+            {advanced && inspectorTab === "signing" && (
               <div className="space-y-3.5">
                 {/* Compact 4-Segment Signing Mode */}
                 <div className="p-3.5 rounded-[14px] bg-[#181c27] space-y-2.5">
@@ -721,7 +686,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                           options={certificates.map((c) => ({
                             value: c.id,
                             label: c.commonName,
-                            sublabel: `${c.source === "keychain" ? "macOS Keychain" : ".p12 Vault"}${
+                            sublabel: `${c.source === "keychain" ? "macOS Keychain" : c.source === "apple_api" ? "Apple API" : ".p12 Vault"}${
                               c.teamId ? ` · ${c.teamId}` : ""
                             }`,
                             badge: c.certType,
@@ -803,24 +768,6 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                     <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
                       {t("identity_title")}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onUpdateOptions(selectedItem.jobId, {
-                          autoReplaceMismatched: !selectedItem.options.autoReplaceMismatched,
-                        })
-                      }
-                      title={t("p_auto_replace_d")}
-                      className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#202534] hover:bg-[#272d40] transition-colors cursor-pointer"
-                    >
-                      <span className="text-[11px] font-medium text-slate-200">
-                        {t("p_auto_replace")}
-                      </span>
-                      <TonalSwitch
-                        checked={Boolean(selectedItem.options.autoReplaceMismatched)}
-                        tone="emerald"
-                      />
-                    </button>
                   </div>
 
                   <div className="grid grid-cols-2 gap-3">
@@ -964,7 +911,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
             )}
 
             {/* TAB 2: TWEAKS & INJECTION */}
-            {inspectorTab === "tweaks" && (
+            {advanced && inspectorTab === "tweaks" && (
               <div className="space-y-3.5">
                 <div className="p-4 rounded-[14px] bg-[#181c27] space-y-3">
                   <div className="flex items-center justify-between gap-3">
@@ -1051,25 +998,33 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                       </h3>
                       <p className="text-[11px] text-slate-400 mt-0.5">{t("hook_desc")}</p>
                     </div>
-                    {currentHookObj && (
-                      <span className="text-[11px] text-indigo-300 bg-indigo-500/14 px-2.5 py-1 rounded-full font-medium">
-                        {currentHookObj.hint}
-                      </span>
-                    )}
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {currentHookObj && (
+                        <span className="text-[11px] text-indigo-300 bg-indigo-500/14 px-2.5 py-1 rounded-full font-medium">
+                          {currentHookObj.hint}
+                        </span>
+                      )}
+                    </div>
                   </div>
 
-                  {selectedItem.options.tweaks.length > 0 &&
-                    selectedItem.options.hookFramework !== "none" &&
-                    cachedFrameworks.length === 0 && (
-                      <div className="p-3 rounded-xl bg-amber-500/12 flex items-start gap-2 text-[11.5px] text-amber-200">
-                        <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                        <span>
-                          {lang === "vi"
-                            ? "Chưa có ElleKit.framework / CydiaSubstrate.framework trong bộ nhớ đệm (mục Cài đặt). Nếu tweak của bạn cần Substrate, hãy nhập framework để app không bị văng trên máy chưa Jailbreak."
-                            : "No ElleKit.framework / CydiaSubstrate.framework cached yet (Settings). If your tweak depends on Substrate, import a runtime framework so the app won't crash on jailed iOS."}
-                        </span>
-                      </div>
-                    )}
+                  {runtimeError && <p className="text-xs text-amber-200">{t("hook_inspect_error")} {runtimeError}</p>}
+                  {runtimeNeeded && (!hasRuntime || selectedItem.options.hookFramework === "none") && (
+                    <div className="p-3 rounded-xl bg-amber-500/12 flex items-center gap-2 text-[11.5px] text-amber-200 flex-wrap">
+                      <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span className="flex-1">{t(selectedItem.options.hookFramework === "none" ? "hook_enable_runtime" : "hook_missing_runtime")} {runtimeNames}</span>
+                      {selectedItem.options.hookFramework !== "none" && (
+                        <button
+                          type="button"
+                          disabled={installingFramework || isRunning}
+                          onClick={handleInstallFramework}
+                          className="px-2.5 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-100 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        >
+                          {installingFramework ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                          {t("hook_install_zip")}
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-5 gap-1 p-1 rounded-xl bg-[#0b0d12]">
                     {hookFrameworks.map((fw) => {
@@ -1113,7 +1068,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
             )}
 
             {/* TAB 3: PATCHER & PLUGINS */}
-            {inspectorTab === "patcher" && (
+            {advanced && inspectorTab === "patcher" && (
               <div className="space-y-3.5">
                 <div className="p-4 rounded-[14px] bg-[#181c27] space-y-3">
                   <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
@@ -1133,11 +1088,6 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                         key: "ignorePreflightErrors",
                         label: t("p_preflight"),
                         desc: t("p_preflight_d"),
-                      },
-                      {
-                        key: "autoReplaceMismatched",
-                        label: t("p_auto_replace"),
-                        desc: t("p_auto_replace_d"),
                       },
                     ].map((item) => {
                       const on = Boolean(selectedItem.options[item.key as keyof SigningOptions]);

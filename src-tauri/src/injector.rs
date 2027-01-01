@@ -1,6 +1,7 @@
 use crate::models::{HookFramework, TweakItem};
 use anyhow::{anyhow, Context, Result};
 use flate2::read::GzDecoder;
+use goblin::mach::{constants::cputype::CPU_TYPE_ARM64, header::MH_DYLIB};
 use plist::Value;
 use std::fs::{self, File};
 use std::io::Read;
@@ -25,6 +26,9 @@ const LEGACY_SUBSTRATE_PATHS: &[&str] = &[
     "/usr/lib/substrate/SubstrateInserter.dylib",
     "@executable_path/Frameworks/CydiaSubstrate.framework/CydiaSubstrate",
     "@loader_path/CydiaSubstrate.framework/CydiaSubstrate",
+    "@rpath/CydiaSubstrate.framework/CydiaSubstrate",
+    "@rpath/ElleKit.framework/ElleKit",
+    "@rpath/Substitute.framework/Substitute",
     "/usr/lib/libsubstitute.dylib",
     "/usr/lib/libellekit.dylib",
 ];
@@ -103,6 +107,9 @@ pub fn inject_tweaks(
                 let dst = frameworks_dir.join(&fname);
                 copy_dir_recursive(src, &dst)?;
                 let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or(&fname);
+                if binary_references_substrate(&dst.join(stem)).unwrap_or(false) {
+                    needs_substrate = true;
+                }
                 dylibs_to_load.push(format!("@rpath/{}/{}", fname, stem));
                 result.injected_dylibs.push(fname);
             }
@@ -196,14 +203,23 @@ pub fn inject_tweaks(
                     copy_dir_recursive(&fw, &dst)?;
                     log(&format!("Embedded runtime hooking framework: {}", name));
                 }
+                if name == "Substitute.framework" {
+                    Some("@rpath/Substitute.framework/Substitute")
+                } else {
+                    Some("@rpath/CydiaSubstrate.framework/CydiaSubstrate")
+                }
+            } else {
+                Some("@rpath/CydiaSubstrate.framework/CydiaSubstrate")
             }
-            Some("@rpath/CydiaSubstrate.framework/CydiaSubstrate")
         }
     };
 
     if let Some(new_sub_path) = target_substrate_rpath {
         for dylib_name in &result.injected_dylibs {
-            let dylib_path = frameworks_dir.join(dylib_name);
+            let mut dylib_path = frameworks_dir.join(dylib_name);
+            if let Some(stem) = dylib_name.strip_suffix(".framework").filter(|_| dylib_path.is_dir()) {
+                dylib_path.push(stem);
+            }
             if dylib_path.is_file() {
                 if let Ok(rewritten) = rewrite_macho_dylib_paths(&dylib_path, LEGACY_SUBSTRATE_PATHS, new_sub_path) {
                     if rewritten > 0 {
@@ -268,6 +284,10 @@ fn find_main_executable(app_dir: &Path) -> Result<PathBuf> {
 }
 
 fn extract_deb(deb_path: &Path, out_dir: &Path) -> Result<()> {
+    unpack_deb(deb_path, out_dir, u64::MAX)
+}
+
+fn unpack_deb(deb_path: &Path, out_dir: &Path, limit: u64) -> Result<()> {
     let file = File::open(deb_path)?;
     let mut archive = ar::Archive::new(file);
     while let Some(entry_res) = archive.next_entry() {
@@ -277,18 +297,21 @@ fn extract_deb(deb_path: &Path, out_dir: &Path) -> Result<()> {
             continue;
         }
         let mut bytes = Vec::new();
+        if entry.header().size() > limit {
+            return Err(anyhow!("Tweak archive exceeds the inspection limit."));
+        }
         entry.read_to_end(&mut bytes)?;
 
         if name.ends_with(".gz") {
             let dec = GzDecoder::new(&bytes[..]);
-            TarArchive::new(dec).unpack(out_dir)?;
+            TarArchive::new(dec.take(limit)).unpack(out_dir)?;
         } else if name.ends_with(".xz") || name.ends_with(".lzma") {
             let dec = XzDecoder::new(&bytes[..]);
-            TarArchive::new(dec).unpack(out_dir)?;
+            TarArchive::new(dec.take(limit)).unpack(out_dir)?;
         } else if name.ends_with(".zst") {
             let dec = ruzstd::StreamingDecoder::new(&bytes[..])
                 .map_err(|e| anyhow!("zstd decode error: {:?}", e))?;
-            TarArchive::new(dec).unpack(out_dir)?;
+            TarArchive::new(dec.take(limit)).unpack(out_dir)?;
         } else {
             TarArchive::new(&bytes[..]).unpack(out_dir)?;
         }
@@ -297,12 +320,97 @@ fn extract_deb(deb_path: &Path, out_dir: &Path) -> Result<()> {
     Err(anyhow!("No data.tar.* member found in .deb archive"))
 }
 
+pub fn inspect_tweak_runtime(tweaks: &[TweakItem]) -> Result<bool> {
+    const INSPECTION_LIMIT: u64 = 128 * 1024 * 1024;
+    let mut needed = false;
+    for tweak in tweaks {
+        let path = Path::new(&tweak.path);
+        let ext = path.extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
+        if ext == "dylib" {
+            needed |= inspect_runtime_binary(path, INSPECTION_LIMIT)?;
+            continue;
+        }
+        let staging = tempfile::tempdir()?;
+        let root = match ext.as_str() {
+            "deb" => {
+                unpack_deb(path, staging.path(), INSPECTION_LIMIT)?;
+                staging.path()
+            }
+            "zip" => {
+                let mut archive = ZipArchive::new(File::open(path)?)?;
+                if archive.len() > 4096 {
+                    return Err(anyhow!("Too many entries to inspect the tweak archive."));
+                }
+                extract_zip_archive(&mut archive, staging.path(), INSPECTION_LIMIT)?;
+                staging.path()
+            }
+            "framework" => path,
+            _ => continue,
+        };
+        let mut remaining = INSPECTION_LIMIT;
+        for entry in WalkDir::new(root).into_iter().filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            name != "__MACOSX" && !name.starts_with("._")
+        }) {
+            let entry = entry?;
+            let path = entry.path();
+            let framework_executable = path.parent().is_some_and(|parent| {
+                parent.extension().is_some_and(|ext| ext == "framework") && parent.file_stem() == path.file_name()
+            });
+            if entry.file_type().is_file() && (framework_executable || path.extension().is_some_and(|ext| ext == "dylib")) {
+                let size = entry.metadata()?.len();
+                needed |= inspect_runtime_binary(path, remaining)?;
+                remaining = remaining.saturating_sub(size);
+            }
+        }
+    }
+    Ok(needed)
+}
+
+fn inspect_runtime_binary(path: &Path, limit: u64) -> Result<bool> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(anyhow!("Tweak binary exceeds the inspection limit."));
+    }
+    for (offset, size) in find_macho_slices(&bytes)? {
+        let slice = &bytes[offset..offset + size];
+        let count = u32::from_le_bytes(slice[16..20].try_into()?);
+        let mut rest = &slice[32..];
+        for _ in 0..count {
+            let header = rest.get(..8).context("Incomplete Mach-O load command")?;
+            let kind = u32::from_le_bytes(header[..4].try_into()?);
+            let size = u32::from_le_bytes(header[4..].try_into()?) as usize;
+            let command = rest.get(..size).filter(|_| size >= 8).context("Invalid Mach-O load command size")?;
+            if matches!(kind, LC_LOAD_DYLIB | LC_LOAD_WEAK_DYLIB | LC_REEXPORT_DYLIB) {
+                let offset = u32::from_le_bytes(command.get(8..12).context("Invalid dylib load command")?.try_into()?) as usize;
+                let path = command.get(offset..).context("Invalid dylib path offset")?;
+                let path = path.split(|byte| *byte == 0).next().unwrap_or_default();
+                if LEGACY_SUBSTRATE_PATHS.iter().any(|known| known.as_bytes() == path)
+                    || [b"/ElleKit.framework/ElleKit".as_slice(), b"/CydiaSubstrate.framework/CydiaSubstrate", b"/Substitute.framework/Substitute"].iter().any(|name| path.ends_with(name))
+                {
+                    return Ok(true);
+                }
+            }
+            rest = &rest[size..];
+        }
+    }
+    Ok(false)
+}
+
 fn extract_zip_dir(zip_path: &Path, out_dir: &Path) -> Result<()> {
-    let file = File::open(zip_path)?;
-    let mut archive = ZipArchive::new(file)?;
+    let mut archive = ZipArchive::new(File::open(zip_path)?)?;
+    extract_zip_archive(&mut archive, out_dir, u64::MAX)
+}
+
+fn extract_zip_archive(
+    archive: &mut ZipArchive<File>,
+    out_dir: &Path,
+    mut remaining: u64,
+) -> Result<()> {
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+        let entry = archive.by_index(i)?;
+        let Some(rel) = entry.enclosed_name() else {
             continue;
         };
         let target = out_dir.join(rel);
@@ -313,10 +421,65 @@ fn extract_zip_dir(zip_path: &Path, out_dir: &Path) -> Result<()> {
                 fs::create_dir_all(p)?;
             }
             let mut out = File::create(&target)?;
-            std::io::copy(&mut entry, &mut out)?;
+            let written = std::io::copy(&mut entry.take(remaining.saturating_add(1)), &mut out)?;
+            remaining = remaining
+                .checked_sub(written)
+                .context("ZIP exceeds the extraction size limit")?;
         }
     }
     Ok(())
+}
+
+pub fn import_runtime_zip(zip_path: &Path, cache_dir: &Path) -> Result<String> {
+    let mut archive = ZipArchive::new(File::open(zip_path)?)?;
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    if archive.len() > 2048
+        || archive.decompressed_size().is_none_or(|size| size > u128::from(MAX_BYTES))
+    {
+        return Err(anyhow!(
+            "Runtime ZIP must expand to at most 64 MiB and contain at most 2,048 entries."
+        ));
+    }
+
+    let staging = tempfile::tempdir_in(cache_dir)?;
+    extract_zip_archive(&mut archive, staging.path(), MAX_BYTES)?;
+    let mut runtime = None;
+    for entry in WalkDir::new(staging.path())
+        .into_iter()
+        .filter_entry(|e| e.file_name() != "__MACOSX")
+    {
+        let entry = entry?;
+        let Some(name @ ("ElleKit.framework" | "CydiaSubstrate.framework" | "Substitute.framework")) =
+            entry.file_name().to_str()
+        else {
+            continue;
+        };
+        if entry.file_type().is_dir()
+            && runtime.replace((name.to_owned(), entry.into_path())).is_some()
+        {
+            return Err(anyhow!("Choose a ZIP containing only one supported runtime framework."));
+        }
+    }
+    let (name, path) = runtime.ok_or_else(|| anyhow!(
+        "The ZIP must contain an ElleKit.framework, CydiaSubstrate.framework, or Substitute.framework folder."
+    ))?;
+    let executable = path.join(name.trim_end_matches(".framework"));
+    let data = fs::read(&executable).context("The runtime framework is missing its executable")?;
+    let has_arm64_dylib = find_macho_slices(&data).is_ok_and(|slices| {
+        slices.iter().any(|&(offset, _)| {
+            data[offset + 4..offset + 8] == CPU_TYPE_ARM64.to_le_bytes()
+                && data[offset + 12..offset + 16] == MH_DYLIB.to_le_bytes()
+        })
+    });
+    if !has_arm64_dylib {
+        return Err(anyhow!("The runtime framework must contain an arm64 Mach-O dynamic library."));
+    }
+    let destination = cache_dir.join(&name);
+    if destination.exists() {
+        return Err(anyhow!("{} is already present in the runtime cache.", name));
+    }
+    fs::rename(path, destination)?;
+    Ok(name)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -355,6 +518,9 @@ fn collect_extracted_tweak_dir(
             let dst = frameworks_dir.join(&name);
             copy_dir_recursive(path, &dst)?;
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(&name);
+            if binary_references_substrate(&dst.join(stem)).unwrap_or(false) {
+                *needs_substrate = true;
+            }
             let load = format!("@rpath/{}/{}", name, stem);
             if !dylibs_to_load.contains(&load) {
                 dylibs_to_load.push(load);
@@ -420,13 +586,7 @@ pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 }
 
 fn binary_references_substrate(path: &Path) -> Result<bool> {
-    let bytes = fs::read(path)?;
-    for s in LEGACY_SUBSTRATE_PATHS {
-        if bytes.windows(s.len()).any(|w| w == s.as_bytes()) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    inspect_runtime_binary(path, 128 * 1024 * 1024)
 }
 
 /// Pure-Rust Mach-O load command injector (supports thin 64-bit & Fat/Universal binaries).

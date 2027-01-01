@@ -1,6 +1,6 @@
 [package]
 name = "sign-studio"
-version = "1.0.4"
+version = "1.0.5"
 description = "SignStudio — Cross-platform iOS IPA Signer, Tweak Injector, GitHub IPA Builder & Multi-Device Installer"
 authors = ["Quang Tung Nguyen"]
 edition = "2021"
@@ -36,7 +36,7 @@ xz2 = "0.1"
 ruzstd = "0.7"
 goblin = "0.10"
 apple-codesign = "0.29"
-x509-certificate = "0.25"
+x509-certificate = "0.24"
 idevice = { version = "0.1.69", default-features = false, features = ["usbmuxd", "installation_proxy", "afc", "syslog_relay", "rustls", "ring"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 futures-util = "0.3"
@@ -45,5 +45,10 @@ dirs = "6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 sha2 = "0.10"
 hex = "0.4"
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+rsa = "0.9"
+sha1 = "0.10"
+zeroize = "1"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"

@@ -16,6 +16,9 @@ On Linux, install and run `usbmuxd` for iOS device connections. The installer
 requires WebKitGTK 4.1 for the desktop interface.
 
 ## Core Features
+- **Guided Sign & Install**
+  - Choose an IPA and the devices to install on. SignStudio checks compatibility and suggests an existing signature, matching signing files, or Apple setup.
+  - Follow each device's transfer and installation status. Retry failed devices individually and review any existing app conflict before replacing it.
 - **Push-Notification-Preserving Signing Engine:**
   - Pure-Rust `apple-codesign` engine for `.p12` + `.mobileprovision` (plus automatic macOS Keychain integration on macOS).
   - **Preserve Original Bundle ID (Push Mode)**: keeps `CFBundleIdentifier` intact while signing with your Explicit Ad Hoc Profile entitlements (`aps-environment: production`, `App Groups`, `Communication Notifications`, `Time-Sensitive`), enabling Apple APNs Push Notifications with a personal $99 Apple Developer account.
@@ -32,8 +35,10 @@ requires WebKitGTK 4.1 for the desktop interface.
   - **GitHub Actions Remote**: trigger `workflow_dispatch`, monitor runs, and download `.ipa` artifacts directly.
 - **1-Click Push Profile Creator (App Store Connect API `.p8`):**
   - Generate Explicit Bundle ID + Push + App Groups + Communication + Ad Hoc `.mobileprovision` directly from SignStudio without opening Apple Developer Portal.
-- **Device Manager & AltStore / Feather Sources:**
-  - Inspect connected USB/Wi-Fi devices, copy UDID, list/uninstall apps, capture crash console logs (syslog), and browse AltStore/Feather JSON repos.
+- **Device Manager:**
+  - Inspect connected USB/Wi-Fi devices, copy UDIDs, list or uninstall apps, and capture crash console logs (syslog).
+- **Guided install:** Check the Bundle ID, signing identity, profile and target devices before packaging. Retry only failed installations for up to 30 minutes using the signed IPA. Replacing a conflicting app requires a separate confirmation for that device.
+- **Signing setup:** Connect an App Store Connect Team Key once to prepare a distribution identity and device profile. Signing secrets use macOS Keychain, Windows Credential Manager, or a Secret Service provider on Linux.
 
 ## Development
 ```bash

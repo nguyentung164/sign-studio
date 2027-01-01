@@ -1,19 +1,47 @@
+use crate::credentials;
 use crate::models::{SigningMode, SigningOptions, VaultCertificate, VaultProfile};
 use anyhow::{anyhow, Context, Result};
-use apple_codesign::cryptography::parse_pfx_data;
+use apple_codesign::cryptography::{parse_pfx_data, InMemoryPrivateKey};
 use apple_codesign::{SettingsScope, SigningSettings, UnifiedSigner};
 use chrono::{DateTime, Utc};
 use plist::{Dictionary, Value};
+use rsa::pkcs8::EncodePrivateKey;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
+use x509_certificate::CapturedX509Certificate;
+use zeroize::Zeroizing;
 
 pub fn inspect_p12(path: &Path, password: &str, id: Option<String>) -> Result<VaultCertificate> {
     let bytes = fs::read(path).with_context(|| format!("Cannot read .p12 file: {:?}", path))?;
     let (cert, _key) = parse_pfx_data(&bytes, password)
         .map_err(|e| anyhow!("Invalid .p12 certificate or wrong password: {}", e))?;
 
+    inspect_certificate(&cert, path, id, "p12")
+}
+
+pub fn p12_fingerprint(path: &Path, password: &str) -> Result<String> {
+    let (cert, _) = parse_pfx_data(&fs::read(path)?, password)?;
+    Ok(certificate_fingerprint(&cert))
+}
+
+pub fn read_unprotected_identity(path: &Path) -> Result<(CapturedX509Certificate, Zeroizing<Vec<u8>>)> {
+    let (cert, key) = parse_pfx_data(&fs::read(path)?, "")?;
+    let pkcs8 = key.to_pkcs8_der().map_err(|error| anyhow!("Cannot protect the imported signing key: {error}"))?;
+    Ok((cert, Zeroizing::new(pkcs8.as_bytes().to_vec())))
+}
+
+pub fn certificate_fingerprint(cert: &CapturedX509Certificate) -> String {
+    hex::encode_upper(Sha256::digest(cert.constructed_data()))
+}
+
+pub fn inspect_certificate(
+    cert: &CapturedX509Certificate,
+    path: &Path,
+    id: Option<String>,
+    source: &str,
+) -> Result<VaultCertificate> {
     let common_name = cert
         .subject_common_name()
         .unwrap_or_else(|| "Unknown Certificate".to_string());
@@ -39,9 +67,8 @@ pub fn inspect_p12(path: &Path, password: &str, id: Option<String>) -> Result<Va
     let expires_at = not_after.to_rfc3339();
     let days_left = (not_after - Utc::now()).num_days();
 
-    let der = cert.encode_der().unwrap_or_default();
-    let sha_hex = hex::encode(Sha256::digest(&der));
-    let short_hash = sha_hex[..16].to_uppercase();
+    let fingerprint_sha256 = certificate_fingerprint(cert);
+    let short_hash = fingerprint_sha256[..16].to_owned();
 
     let name = path
         .file_stem()
@@ -57,9 +84,11 @@ pub fn inspect_p12(path: &Path, password: &str, id: Option<String>) -> Result<Va
         expires_at,
         days_left,
         p12_path: path.to_string_lossy().to_string(),
-        password: password.to_string(),
+        legacy_password: None,
+        key_credential: None,
+        fingerprint_sha256,
         sha1: short_hash,
-        source: "p12".to_string(),
+        source: source.to_owned(),
     })
 }
 
@@ -78,6 +107,10 @@ fn extract_team_id_from_subject(cn: &str) -> Option<String> {
 /// Pure-Rust `.mobileprovision` parser (extracts XML plist inside CMS SignedData — works on macOS & Windows).
 pub fn parse_mobileprovision_plist(path: &Path) -> Result<Dictionary> {
     let raw = fs::read(path).with_context(|| format!("Cannot read mobileprovision: {:?}", path))?;
+    parse_mobileprovision_bytes(&raw)
+}
+
+fn parse_mobileprovision_bytes(raw: &[u8]) -> Result<Dictionary> {
     let start_marker = b"<?xml";
     let end_marker = b"</plist>";
 
@@ -101,6 +134,18 @@ pub fn parse_mobileprovision_plist(path: &Path) -> Result<Dictionary> {
 
 pub fn inspect_mobileprovision(path: &Path, id: Option<String>) -> Result<VaultProfile> {
     let dict = parse_mobileprovision_plist(path)?;
+    profile_from_plist(dict, path, id)
+}
+
+pub fn inspect_embedded_profile(bytes: &[u8]) -> Result<crate::models::EmbeddedInstallProfile> {
+    let profile = profile_from_plist(parse_mobileprovision_bytes(bytes)?, Path::new("embedded.mobileprovision"), None)?;
+    Ok(crate::models::EmbeddedInstallProfile {
+        bundle_id_pattern: profile.bundle_id_pattern, profile_type: profile.profile_type,
+        provisioned_devices: profile.provisioned_devices, expires_at: profile.expires_at,
+    })
+}
+
+fn profile_from_plist(dict: Dictionary, path: &Path, id: Option<String>) -> Result<VaultProfile> {
 
     let name = get_str(&dict, "Name").unwrap_or_else(|| {
         path.file_stem()
@@ -204,6 +249,7 @@ pub fn inspect_mobileprovision(path: &Path, id: Option<String>) -> Result<VaultP
         time_sensitive_notifications,
         get_task_allow,
         provisioned_devices,
+        certificate_fingerprints: profile_certificates(&dict),
         expires_at,
         days_left,
     })
@@ -257,7 +303,9 @@ pub fn list_macos_keychain_identities() -> Vec<VaultCertificate> {
                         expires_at: String::new(),
                         days_left: 365,
                         p12_path: String::new(),
-                        password: String::new(),
+                        legacy_password: None,
+                        key_credential: None,
+                        fingerprint_sha256: String::new(),
                         sha1,
                         source: "keychain".to_string(),
                     });
@@ -279,7 +327,17 @@ fn build_entitlements_xml(
     fix_keychain_groups: bool,
     pre_read_keychain_groups: &[String],
 ) -> Result<(String, String)> {
-    let mut keychain_groups = vec![profile.app_id.clone()];
+    let concrete_app_id = if profile.is_wildcard {
+        let info = Value::from_file(app_dir.join("Info.plist"))?;
+        let bundle = info.as_dictionary().and_then(|dict| dict.get("CFBundleIdentifier"))
+            .and_then(Value::as_string).context("Missing CFBundleIdentifier for wildcard profile")?;
+        let (prefix, pattern) = profile.app_id.split_once('.').context("Invalid wildcard application identifier")?;
+        anyhow::ensure!(crate::preflight::matches_bundle(pattern, bundle), "Bundle ID is outside the wildcard profile");
+        format!("{prefix}.{bundle}")
+    } else {
+        profile.app_id.clone()
+    };
+    let mut keychain_groups = vec![concrete_app_id.clone()];
     if fix_keychain_groups {
         let detected = if !pre_read_keychain_groups.is_empty() {
             pre_read_keychain_groups.to_vec()
@@ -303,7 +361,7 @@ fn build_entitlements_xml(
     }
 
     let mut main_dict = Dictionary::new();
-    main_dict.insert("application-identifier".into(), Value::String(profile.app_id.clone()));
+    main_dict.insert("application-identifier".into(), Value::String(concrete_app_id));
     main_dict.insert(
         "com.apple.developer.team-identifier".into(),
         Value::String(profile.team_id.clone()),
@@ -394,6 +452,42 @@ pub fn read_original_keychain_groups(app_dir: &Path, new_team_id: &str) -> Vec<S
         let _ = (app_dir, new_team_id);
     }
     out
+}
+
+pub fn profile_certificates(profile: &Dictionary) -> Vec<String> {
+    profile.get("DeveloperCertificates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_data)
+        .flat_map(|der| [
+            hex::encode_upper(Sha256::digest(der)),
+            hex::encode_upper(sha1::Sha1::digest(der)),
+        ])
+        .collect()
+}
+
+pub fn load_local_signing_identity(
+    cert: &VaultCertificate,
+) -> Result<(CapturedX509Certificate, InMemoryPrivateKey)> {
+    let bytes = fs::read(&cert.p12_path).with_context(|| format!("Signing certificate file is missing: {}", cert.p12_path))?;
+    let secret = cert.key_credential.as_deref()
+        .map(credentials::read)
+        .transpose()?
+        .flatten();
+    if cert.key_credential.is_some() && secret.is_none() {
+        return Err(anyhow!("The signing credential is missing from the system store. Re-import the signing identity."));
+    }
+    if matches!(cert.source.as_str(), "apple_api" | "imported_key") {
+        let key = secret.as_ref().context("Missing Apple signing key")?;
+        return Ok((CapturedX509Certificate::from_der(bytes)?, InMemoryPrivateKey::from_pkcs8_der(key.as_slice())?));
+    }
+    let password = if let Some(secret) = secret.as_ref() {
+        std::str::from_utf8(secret).context("Invalid saved .p12 password")?
+    } else {
+        cert.legacy_password.as_deref().unwrap_or_default()
+    };
+    parse_pfx_data(&bytes, password).map_err(|e| anyhow!("Failed unlocking .p12 certificate: {}", e))
 }
 
 /// Validates compatibility between selected certificate & provisioning profile before signing.
@@ -573,10 +667,7 @@ pub fn sign_app_bundle(
         plugins.len()
     ));
 
-    let p12_bytes =
-        fs::read(&cert.p12_path).with_context(|| format!("Cannot read .p12 file: {}", cert.p12_path))?;
-    let (x509_cert, private_key) = parse_pfx_data(&p12_bytes, &cert.password)
-        .map_err(|e| anyhow!("Failed unlocking .p12 certificate: {}", e))?;
+    let (x509_cert, private_key) = load_local_signing_identity(cert)?;
 
     // Sign nested frameworks & dylibs
     let mut base_settings = SigningSettings::default();

@@ -9,15 +9,22 @@ import type {
   AscConfig,
   AscDevice,
   BatchJobRequest,
+  BatchJobResult,
   CreatePushProfileRequest,
   DeviceInfo,
+  DeviceScan,
   GithubLocalBuildRequest,
   GithubReleaseInfo,
   GithubWorkflowRunInfo,
   GithubWorkflowTriggerRequest,
   InstalledAppInfo,
+  InstallGuidance,
   IpaInfo,
   PlatformInfo,
+  PreflightIssue,
+  PrepareAppleSigningRequest,
+  SigningOptions,
+  TweakItem,
   VaultCertificate,
   VaultProfile,
 } from "../types";
@@ -35,15 +42,23 @@ export const api = {
   savePreset: (preset: AppPreset) => invoke<AppPreset>("save_preset", { preset }),
   removePreset: (id: string) => invoke<void>("remove_preset", { id }),
   importHookFramework: (path: string) => invoke<string>("import_hook_framework", { path }),
+  inspectTweakRuntime: (tweaks: TweakItem[]) => invoke<boolean>("inspect_tweak_runtime", { tweaks }),
 
   listDevices: () => invoke<DeviceInfo[]>("list_connected_devices"),
+  scanInstallDevices: () => invoke<DeviceScan>("scan_install_devices"),
   listDeviceApps: (udid: string) => invoke<InstalledAppInfo[]>("list_device_apps", { udid }),
   uninstallDeviceApp: (udid: string, bundleId: string) =>
     invoke<void>("uninstall_device_app", { udid, bundleId }),
   readDeviceSyslog: (udid: string, maxLines = 100) =>
     invoke<string[]>("read_device_syslog", { udid, maxLines }),
 
-  runBatchJobs: (jobs: BatchJobRequest[]) => invoke<string[]>("run_batch_jobs", { jobs }),
+  preflightJob: (ipa: IpaInfo, options: SigningOptions, deviceUdids: string[]) =>
+    invoke<PreflightIssue[]>("preflight_job", { ipa, options, deviceUdids }),
+  installGuidance: (ipa: IpaInfo, options: SigningOptions, deviceUdids: string[], suggestPair: boolean) =>
+    invoke<InstallGuidance>("install_guidance", { ipa, options, deviceUdids, suggestPair }),
+  runBatchJobs: (jobs: BatchJobRequest[]) => invoke<BatchJobResult[]>("run_batch_jobs", { jobs }),
+  retryInstallation: (jobId: string, deviceUdids: string[], replace: boolean) =>
+    invoke<BatchJobResult>("retry_installation", { jobId, deviceUdids, replace }),
 
   saveAscConfig: (issuerId: string, keyId: string, privateKeyPath: string, teamId?: string) =>
     invoke<AscConfig>("save_asc_config", {
@@ -58,6 +73,8 @@ export const api = {
   ascListCertificates: () => invoke<AscCertificate[]>("asc_list_certificates"),
   ascCreatePushProfile: (request: CreatePushProfileRequest) =>
     invoke<VaultProfile>("asc_create_push_profile", { request }),
+  ascPrepareSigning: (request: PrepareAppleSigningRequest) =>
+    invoke<{ certificate: VaultCertificate; profile: VaultProfile }>("asc_prepare_signing", { request }),
 
   saveGithubToken: (token: string | null) => invoke<void>("save_github_token", { token }),
   setAutoCleanup: (enabled: boolean) => invoke<void>("set_auto_cleanup", { enabled }),

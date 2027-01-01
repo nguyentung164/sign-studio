@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   CheckCircle2,
   Cloud,
+  ExternalLink,
   FileKey2,
   KeyRound,
   Loader2,
@@ -28,6 +30,7 @@ interface VaultPageProps {
   certificates: VaultCertificate[];
   profiles: VaultProfile[];
   ascConfig: AscConfig | null;
+  credentialMigrationPending: boolean;
   connectedDevices: DeviceInfo[];
   onRefreshVault: () => Promise<void>;
   onNotify: (msg: string, type?: "success" | "error") => void;
@@ -37,6 +40,7 @@ export const VaultPage: React.FC<VaultPageProps> = ({
   certificates,
   profiles,
   ascConfig,
+  credentialMigrationPending,
   connectedDevices,
   onRefreshVault,
   onNotify,
@@ -75,6 +79,10 @@ export const VaultPage: React.FC<VaultPageProps> = ({
   const [enableComm, setEnableComm] = useState(true);
   const [enableTimeSensitive, setEnableTimeSensitive] = useState(true);
   const [creatingProfile, setCreatingProfile] = useState(false);
+
+  const openApplePage = (url: string) => {
+    void openUrl(url).catch((e: unknown) => onNotify(String(e), "error"));
+  };
 
   const handlePickP12 = async () => {
     const files = await pickFiles({
@@ -127,26 +135,39 @@ export const VaultPage: React.FC<VaultPageProps> = ({
   };
 
   const handlePickP8 = async () => {
-    const files = await pickFiles({
-      title: t("asc_select_p8"),
-      filters: [{ name: "Apple API Key", extensions: ["p8"] }],
-    });
-    if (files[0]) setP8Path(files[0]);
+    try {
+      const [path] = await pickFiles({
+        title: t("asc_select_p8"),
+        filters: [{ name: "Apple API Key", extensions: ["p8"] }],
+      });
+      if (!path) return;
+      setP8Path(path);
+      const fileName = path.split(/[\\/]/).pop() ?? "";
+      const match = /^AuthKey_([A-Z0-9]{10})\.p8$/i.exec(fileName);
+      if (match) setKeyId(match[1].toUpperCase());
+    } catch (e: unknown) {
+      onNotify(String(e), "error");
+    }
   };
 
   const handleSaveAndSyncAsc = async () => {
-    if (!issuerId.trim() || !keyId.trim() || !p8Path.trim()) {
+    const issuer = issuerId.trim();
+    const key = keyId.trim().toUpperCase();
+    const configChanged = ascConfig?.issuerId !== issuer || ascConfig.keyId !== key
+      || Boolean(p8Path && ascConfig.privateKeyPath !== p8Path);
+    if (!issuer || !key || (configChanged && !p8Path)) {
       onNotify(
-        lang === "vi"
-          ? "Vui lòng nhập Issuer ID, Key ID và chọn tệp khóa .p8."
-          : "Fill Issuer ID, Key ID, and select your .p8 private key file.",
+        lang === "vi" ? "Nhập Issuer ID, Key ID và chọn tệp .p8." : "Enter the Issuer ID, Key ID, and select your .p8 file.",
         "error"
       );
       return;
     }
     setLoadingAsc(true);
     try {
-      await api.saveAscConfig(issuerId.trim(), keyId.trim(), p8Path.trim());
+      if (configChanged) {
+        const saved = await api.saveAscConfig(issuer, key, p8Path);
+        setP8Path(saved.privateKeyPath);
+      }
       const [devs, certs] = await Promise.all([
         api.ascListDevices(),
         api.ascListCertificates(),
@@ -155,7 +176,7 @@ export const VaultPage: React.FC<VaultPageProps> = ({
       setAscCerts(certs);
       setSelectedAscDeviceIds(devs.filter((d) => d.status === "ENABLED").map((d) => d.id));
       const dist = certs.find((c) => c.certificateType.includes("DISTRIBUTION")) ?? certs[0];
-      if (dist) setSelectedAscCertId(dist.id);
+      setSelectedAscCertId(dist?.id ?? "");
       await onRefreshVault();
       onNotify(
         lang === "vi"
@@ -239,6 +260,14 @@ export const VaultPage: React.FC<VaultPageProps> = ({
             <p className="text-xs text-slate-400 mt-0.5">{t("vault_desc")}</p>
           </div>
 
+          {credentialMigrationPending && (
+            <div className="rounded-xl bg-amber-500/12 p-3 text-xs text-amber-200 flex items-center justify-between gap-3">
+              <span>{t("credential_migration")}</span>
+              <button className="rounded-lg bg-amber-500/18 px-3 py-1.5 shrink-0 hover:bg-amber-500/25 cursor-pointer" onClick={() => void onRefreshVault().catch((error: unknown) => onNotify(String(error), "error"))}>
+                {t("refresh")}
+              </button>
+            </div>
+          )}
           {/* SECTION 1: SIGNING CERTIFICATES TABLE */}
           <div className="rounded-2xl bg-[#181c27] p-4 space-y-3.5">
             <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -314,7 +343,7 @@ export const VaultPage: React.FC<VaultPageProps> = ({
                         </td>
                         <td className="py-2.5 px-3">
                           <span className="px-2 py-0.5 rounded-full bg-white/[0.06] text-slate-300 text-[10.5px] font-medium">
-                            {c.source === "keychain" ? "macOS Keychain" : ".p12 Vault"}
+                            {c.source === "keychain" ? "macOS Keychain" : c.source === "apple_api" ? "Apple API" : ".p12 Vault"}
                           </span>
                         </td>
                         <td className="py-2.5 px-3 text-[11px] font-mono text-indigo-300">
@@ -335,7 +364,7 @@ export const VaultPage: React.FC<VaultPageProps> = ({
                           {c.sha1.slice(0, 12)}
                         </td>
                         <td className="py-2.5 pl-3 pr-4 text-right">
-                          {c.source === "p12" &&
+                          {c.source !== "keychain" &&
                             (confirmDeleteId === `cert:${c.id}` ? (
                               <button
                                 onClick={async () => {
@@ -391,8 +420,15 @@ export const VaultPage: React.FC<VaultPageProps> = ({
             </div>
 
             {profiles.length === 0 ? (
-              <div className="p-6 rounded-xl bg-[#11141c] text-center text-xs text-slate-400">
-                {t("no_profiles")}
+              <div className="p-6 rounded-xl bg-[#11141c] text-center text-xs text-slate-400 space-y-2">
+                <p>{t("no_profiles")}</p>
+                <button
+                  type="button"
+                  onClick={() => openApplePage("https://developer.apple.com/account/resources/profiles/list")}
+                  className="inline-flex items-center gap-1.5 text-sky-300 hover:text-sky-200 font-semibold cursor-pointer"
+                >
+                  {t("open_apple_profiles")} <ExternalLink className="w-3.5 h-3.5" />
+                </button>
               </div>
             ) : (
               <div className="rounded-xl bg-[#11141c] overflow-hidden">
@@ -523,12 +559,23 @@ export const VaultPage: React.FC<VaultPageProps> = ({
                 </h2>
                 <p className="text-[11.5px] text-slate-400 mt-0.5">{t("asc_desc")}</p>
               </div>
-              {ascConfig && (
-                <span className="px-3 py-1 rounded-full bg-emerald-500/15 text-emerald-300 text-[11px] font-semibold flex items-center gap-1.5">
-                  <CheckCircle2 className="w-3.5 h-3.5" /> {t("asc_configured")}
-                </span>
-              )}
+              <div className="flex items-center gap-2 flex-wrap">
+                {ascConfig && (
+                  <span className="px-3 py-1 rounded-full bg-emerald-500/15 text-emerald-300 text-[11px] font-semibold flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5" /> {t("asc_configured")}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => openApplePage("https://appstoreconnect.apple.com/access/integrations/api")}
+                  className="px-3 py-2 rounded-xl bg-indigo-500/18 hover:bg-indigo-500/28 text-indigo-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  {t("asc_open_apple")} <ExternalLink className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
+
+            {!ascConfig && <p className="text-xs leading-relaxed text-slate-300">{t("asc_setup_hint")}</p>}
 
             <div className="grid grid-cols-3 gap-3">
               <div>
@@ -537,6 +584,7 @@ export const VaultPage: React.FC<VaultPageProps> = ({
                   type="text"
                   value={issuerId}
                   onChange={(e) => setIssuerId(e.target.value)}
+                  disabled={loadingAsc}
                   placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
                   className="w-full px-3 py-2 rounded-xl bg-[#0b0d12]/70 text-xs text-white font-mono placeholder:text-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
                 />
@@ -547,6 +595,7 @@ export const VaultPage: React.FC<VaultPageProps> = ({
                   type="text"
                   value={keyId}
                   onChange={(e) => setKeyId(e.target.value)}
+                  disabled={loadingAsc}
                   placeholder="ABC1234567"
                   className="w-full px-3 py-2 rounded-xl bg-[#0b0d12]/70 text-xs text-white font-mono placeholder:text-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
                 />
@@ -556,9 +605,10 @@ export const VaultPage: React.FC<VaultPageProps> = ({
                 <div className="flex gap-2">
                   <button
                     onClick={handlePickP8}
+                    disabled={loadingAsc}
                     className="flex-1 px-3 py-2 rounded-xl bg-[#0b0d12]/70 hover:bg-[#202534] text-xs text-slate-300 truncate text-left cursor-pointer"
                   >
-                    {p8Path ? p8Path.split(/[\\/]/).pop() : t("asc_select_p8")}
+                    {p8Path ? p8Path.split(/[\\/]/).pop() : t(ascConfig ? "asc_secure_key" : "asc_select_p8")}
                   </button>
                   <button
                     onClick={handleSaveAndSyncAsc}

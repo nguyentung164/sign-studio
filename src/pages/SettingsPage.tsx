@@ -91,6 +91,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     const files = await pickFiles({
       title: t("set_fw_dylib"),
       multiple: true,
+      filters: [{ name: "Runtime (.dylib, .zip)", extensions: ["dylib", "zip"] }],
     });
     if (files.length === 0) return;
     try {

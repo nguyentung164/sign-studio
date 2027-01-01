@@ -9,6 +9,14 @@
 
 Linux device connections require `usbmuxd`. macOS builds are ad-hoc signed and have no Apple notarization. Windows installers have no Authenticode signature.
 
+### SignStudio 1.0.5
+
+- Follow three steps to choose an IPA, select your devices, and install. SignStudio checks device readiness, the iOS version, and available signing profiles. Advanced IPA editing stays under **Advanced**.
+- Install an eligible IPA using its existing signature, import signing files, or set up signing using an App Store Connect Team Key. Signing credentials are stored using the system credential store.
+- See transfer progress for each device and retry individual failures. Review conflicts and confirm before removing an existing app. Temporary installation files are cleaned up automatically.
+- Get Windows connection and trust prompts where you select devices. Import a runtime framework from a local framework bundle or ZIP file.
+- Tabs now appear in this order: Sign & Install, Devices, Certificates, and GitHub.
+
 ### SignStudio 1.0.4
 
 - Windows 11: the frameless window has rounded corners, a native shadow, and a thin border again.

@@ -20,6 +20,7 @@ export interface IpaInfo {
   executableName: string;
   iconBase64: string | null;
   isEncrypted: boolean;
+  embeddedProfile?: { bundleIdPattern: string; profileType: string; provisionedDevices: string[]; expiresAt: string } | null;
   hasWatchApp: boolean;
   fileSharingEnabled: boolean;
   supportedDevices: string[];
@@ -70,6 +71,51 @@ export interface BatchJobRequest {
   deviceUdids: string[];
 }
 
+export interface DeviceInstallResult {
+  udid: string;
+  error: string | null;
+  conflict: boolean;
+  verifyFirst: boolean;
+  stoppedAt?: DeviceProgress | null;
+}
+
+export type DeviceProgress =
+  | { stage: "waiting" | "connecting" | "core_device" | "removing" | "done" | "failed" }
+  | { stage: "uploading"; sentBytes: number; totalBytes: number }
+  | { stage: "installing"; percent: number | null };
+
+export interface DeviceProgressEvent {
+  jobId: string;
+  udid: string;
+  progress: DeviceProgress;
+}
+
+export interface InstallGuidance {
+  directInstall: boolean;
+  signingPair: { certId: string; profileId: string; certificate: string; profile: string } | null;
+}
+
+export interface DeviceScan {
+  devices: DeviceInfo[];
+  usbServiceAvailable: boolean;
+}
+
+export interface BatchJobResult {
+  jobId: string;
+  outputIpa: string | null;
+  error: string | null;
+  devices: DeviceInstallResult[];
+  canRetry: boolean;
+  retryUntil: string | null;
+}
+
+export interface PreflightIssue {
+  code: "target_missing" | "ipa_encrypted" | "bundle_invalid" | "cert_expired" | "cert_missing"
+    | "profile_missing" | "profile_expired" | "profile_store" | "profile_bundle" | "profile_team"
+    | "profile_type" | "profile_cert" | "profile_device" | "target_unpaired" | "target_os";
+  detail: string | null;
+}
+
 export interface QueueItem {
   jobId: string;
   ipa: IpaInfo;
@@ -90,9 +136,9 @@ export interface VaultCertificate {
   expiresAt: string;
   daysLeft: number;
   p12Path: string;
-  password: string;
+  fingerprintSha256: string;
   sha1: string;
-  source: "p12" | "keychain";
+  source: "p12" | "imported_key" | "keychain" | "apple_api";
 }
 
 export interface VaultProfile {
@@ -175,6 +221,16 @@ export interface CreatePushProfileRequest {
   enablePush: boolean;
   enableCommunication: boolean;
   enableTimeSensitive: boolean;
+}
+
+export interface PrepareAppleSigningRequest {
+  appName: string;
+  bundleId: string;
+  deviceUdids: string[];
+  preferredCertId: string | null;
+  registerMissing: boolean;
+  createCertificate: boolean;
+  enablePush: boolean;
 }
 
 export interface GithubAssetInfo {
@@ -275,6 +331,7 @@ export interface AppDatabase {
   altstoreSources: AltStoreSource[];
   githubToken: string | null;
   autoCleanupAfterInstall: boolean;
+  credentialMigrationPending: boolean;
 }
 
 export function createDefaultSigningOptions(

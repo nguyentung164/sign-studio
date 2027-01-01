@@ -1,3 +1,4 @@
+use crate::credentials;
 use crate::models::{AscCertificate, AscConfig, AscDevice, CreatePushProfileRequest, VaultProfile};
 use crate::signer::inspect_mobileprovision;
 use anyhow::{anyhow, Context, Result};
@@ -6,7 +7,14 @@ use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::{json, Value};
+use apple_codesign::cryptography::InMemoryPrivateKey;
+use rsa::pkcs8::EncodePrivateKey;
+use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::{Read, Write};
+use x509_certificate::signing::Sign;
+use x509_certificate::{CapturedX509Certificate, X509CertificateBuilder};
+use zeroize::Zeroizing;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,10 +28,31 @@ struct AscClaims<'a> {
     aud: &'a str,
 }
 
-fn generate_jwt(config: &AscConfig) -> Result<String> {
-    let pem = fs::read(&config.private_key_path)
-        .with_context(|| format!("Cannot read .p8 private key: {}", config.private_key_path))?;
-    let key = EncodingKey::from_ec_pem(&pem)
+pub fn read_key_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    const LIMIT: u64 = 16 * 1024;
+    let mut pem = Zeroizing::new(Vec::new());
+    fs::File::open(path).context("Cannot open the selected .p8 file")?
+        .take(LIMIT + 1).read_to_end(&mut pem)?;
+    if pem.is_empty() || pem.len() as u64 > LIMIT {
+        return Err(anyhow!("The selected .p8 file has an invalid size."));
+    }
+    Ok(pem)
+}
+
+async fn generate_jwt(config: &AscConfig) -> Result<String> {
+    let config = config.clone();
+    tokio::task::spawn_blocking(move || {
+        let pem = if let Some(id) = &config.key_credential {
+            credentials::read(id)?.context("Apple API key is missing from the system credential store. Reconnect Apple.")?
+        } else {
+            read_key_file(Path::new(&config.private_key_path))?
+        };
+        jwt_with_key(&config, &pem)
+    }).await?
+}
+
+fn jwt_with_key(config: &AscConfig, pem: &[u8]) -> Result<String> {
+    let key = EncodingKey::from_ec_pem(pem)
         .map_err(|e| anyhow!("Invalid ES256 .p8 private key: {}", e))?;
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
@@ -74,30 +103,53 @@ async fn asc_request(
     Ok(serde_json::from_str(&text)?)
 }
 
-pub async fn list_asc_devices(config: &AscConfig) -> Result<Vec<AscDevice>> {
-    let token = generate_jwt(config)?;
+pub async fn verify_credentials(config: &AscConfig, pem: &[u8]) -> Result<()> {
+    let token = jwt_with_key(config, pem)?;
     let client = build_client()?;
-    let json = asc_request(&client, &token, reqwest::Method::GET, "/devices?limit=200", None).await?;
+    tokio::try_join!(
+        asc_request(&client, &token, reqwest::Method::GET, "/devices?limit=1", None),
+        asc_request(&client, &token, reqwest::Method::GET, "/certificates?limit=1", None),
+    )?;
+    Ok(())
+}
+
+async fn list_resources(client: &Client, token: &str, first: &str) -> Result<Vec<Value>> {
+    let mut path = first.to_owned();
+    let mut result = Vec::new();
+    for _ in 0..25 {
+        let response = asc_request(client, token, reqwest::Method::GET, &path, None).await?;
+        let page = response["data"].as_array().context("Apple did not return a resource list")?;
+        result.extend(page.iter().cloned());
+        let Some(next) = response["links"]["next"].as_str() else { return Ok(result); };
+        let next = next.strip_prefix(ASC_BASE).filter(|p| p.starts_with('/'))
+            .context("Apple returned an unexpected pagination URL")?;
+        path = next.to_owned();
+    }
+    Err(anyhow!("Apple returned too many pages. Narrow the account’s resources and retry."))
+}
+
+pub async fn list_asc_devices(config: &AscConfig) -> Result<Vec<AscDevice>> {
+    let token = generate_jwt(config).await?;
+    let client = build_client()?;
+    let records = list_resources(&client, &token, "/devices?limit=200").await?;
     let mut out = Vec::new();
-    if let Some(arr) = json.get("data").and_then(|v| v.as_array()) {
-        for item in arr {
-            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-            let attrs = item.get("attributes").unwrap_or(&Value::Null);
-            out.push(AscDevice {
-                id,
-                name: attrs.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                udid: attrs.get("udid").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                platform: attrs.get("platform").and_then(|v| v.as_str()).unwrap_or("IOS").to_string(),
-                status: attrs.get("status").and_then(|v| v.as_str()).unwrap_or("ENABLED").to_string(),
-                model: attrs.get("model").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-            });
-        }
+    for item in records {
+        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let attrs = item.get("attributes").unwrap_or(&Value::Null);
+        out.push(AscDevice {
+            id,
+            name: attrs.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            udid: attrs.get("udid").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            platform: attrs.get("platform").and_then(|v| v.as_str()).unwrap_or("IOS").to_string(),
+            status: attrs.get("status").and_then(|v| v.as_str()).unwrap_or("ENABLED").to_string(),
+            model: attrs.get("model").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        });
     }
     Ok(out)
 }
 
 pub async fn register_asc_device(config: &AscConfig, name: &str, udid: &str) -> Result<AscDevice> {
-    let token = generate_jwt(config)?;
+    let token = generate_jwt(config).await?;
     let client = build_client()?;
     let body = json!({
         "data": {
@@ -123,47 +175,105 @@ pub async fn register_asc_device(config: &AscConfig, name: &str, udid: &str) -> 
 }
 
 pub async fn list_asc_certificates(config: &AscConfig) -> Result<Vec<AscCertificate>> {
-    let token = generate_jwt(config)?;
+    let token = generate_jwt(config).await?;
     let client = build_client()?;
-    let json = asc_request(
-        &client,
-        &token,
-        reqwest::Method::GET,
-        "/certificates?limit=100",
-        None,
-    )
-    .await?;
-    let mut out = Vec::new();
-    if let Some(arr) = json.get("data").and_then(|v| v.as_array()) {
-        for item in arr {
-            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-            let attrs = item.get("attributes").unwrap_or(&Value::Null);
-            let ctype = attrs
-                .get("certificateType")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            if !(ctype.contains("DISTRIBUTION") || ctype.contains("DEVELOPMENT")) {
-                continue;
-            }
-            out.push(AscCertificate {
-                id,
-                name: attrs.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                display_name: attrs
-                    .get("displayName")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                certificate_type: ctype,
-                expiration_date: attrs
-                    .get("expirationDate")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-            });
-        }
+    let records = list_resources(
+        &client, &token, "/certificates?limit=100&fields[certificates]=name,displayName,certificateType,expirationDate,certificateContent,activated",
+    ).await?;
+    Ok(records.iter().filter_map(|record| {
+        let cert = parse_certificate(record)?;
+        matches!(cert.certificate_type.as_str(), "DISTRIBUTION" | "IOS_DISTRIBUTION" | "DEVELOPMENT" | "IOS_DEVELOPMENT")
+            .then_some(cert)
+    }).collect())
+}
+
+fn parse_certificate(record: &Value) -> Option<AscCertificate> {
+    let attrs = &record["attributes"];
+    if attrs["activated"].as_bool() == Some(false) {
+        return None;
     }
-    Ok(out)
+    let certificate_content = attrs["certificateContent"].as_str()
+        .and_then(|content| base64::engine::general_purpose::STANDARD.decode(content).ok());
+    let fingerprint_sha256 = certificate_content.as_ref()
+        .map(|der| hex::encode_upper(Sha256::digest(der)))
+        .unwrap_or_default();
+    Some(AscCertificate {
+        id: record["id"].as_str()?.to_owned(),
+        name: attrs["name"].as_str().unwrap_or_default().to_owned(),
+        display_name: attrs["displayName"].as_str().unwrap_or_default().to_owned(),
+        certificate_type: attrs["certificateType"].as_str()?.to_owned(),
+        expiration_date: attrs["expirationDate"].as_str().unwrap_or_default().to_owned(),
+        fingerprint_sha256,
+        certificate_content,
+    })
+}
+
+pub fn is_distribution(cert: &AscCertificate) -> bool {
+    matches!(cert.certificate_type.as_str(), "DISTRIBUTION" | "IOS_DISTRIBUTION")
+        && chrono::DateTime::parse_from_rfc3339(&cert.expiration_date)
+            .is_ok_and(|expiry| expiry > chrono::Utc::now())
+}
+
+pub async fn get_or_create_distribution_certificate(
+    config: &AscConfig,
+    records: &[AscCertificate],
+) -> Result<(AscCertificate, String)> {
+    let id = format!("asc-signing:{}", config.issuer_id);
+    let key_id = id.clone();
+    let key = tokio::task::spawn_blocking(move || -> Result<InMemoryPrivateKey> {
+        if let Some(key) = credentials::read(&key_id)? {
+            return Ok(InMemoryPrivateKey::from_pkcs8_der(key.as_slice())?);
+        }
+        let rsa = rsa::RsaPrivateKey::new(&mut rand_core::OsRng, 2048)?;
+        let der = rsa.to_pkcs8_der()?;
+        credentials::write(&key_id, der.as_bytes())?;
+        Ok(InMemoryPrivateKey::from_pkcs8_der(der.as_bytes())?)
+    }).await??;
+    let public_key = key.public_key_data();
+    let matches_key = |certificate: &AscCertificate| {
+        certificate.certificate_content.as_ref()
+            .and_then(|der| CapturedX509Certificate::from_der(der.as_slice()).ok())
+            .is_some_and(|certificate| certificate.public_key_data() == public_key)
+    };
+    if let Some(existing) = records.iter().find(|cert| is_distribution(cert) && matches_key(cert)) {
+        return Ok((existing.clone(), id));
+    }
+
+    let csr = distribution_csr(&key)?.encode_pem()?;
+    let token = generate_jwt(config).await?;
+    let client = build_client()?;
+    let body = json!({"data": {"type": "certificates", "attributes": {
+        "certificateType": "DISTRIBUTION",
+        "csrContent": csr,
+    }}});
+    let response = asc_request(&client, &token, reqwest::Method::POST, "/certificates", Some(body)).await?;
+    let issued = parse_certificate(&response["data"]).filter(matches_key)
+        .context("Apple did not return a certificate matching the generated signing key. Sync and retry.")?;
+    Ok((issued, id))
+}
+
+fn distribution_csr(key: &InMemoryPrivateKey) -> Result<x509_certificate::rfc2986::CertificationRequest> {
+    let mut builder = X509CertificateBuilder::default();
+    builder.subject().append_common_name_utf8_string("SignStudio Apple Distribution")
+        .map_err(|_| anyhow!("Invalid certificate subject"))?;
+    Ok(builder.create_certificate_signing_request(key)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distribution_csr_uses_the_locally_generated_key() {
+        let generated = rsa::RsaPrivateKey::new(&mut rand_core::OsRng, 2048).unwrap();
+        let encoded = generated.to_pkcs8_der().unwrap();
+        let key = InMemoryPrivateKey::from_pkcs8_der(encoded.as_bytes()).unwrap();
+        let request = distribution_csr(&key).unwrap();
+        let pem = request.encode_pem().unwrap();
+        assert!(pem.starts_with("-----BEGIN CERTIFICATE REQUEST-----"));
+        assert_eq!(request.certificate_request_info.subject_public_key_info.subject_public_key.octet_bytes(), &key.public_key_data()[..]);
+        assert!(request.signature.octet_bytes().len() >= 256);
+    }
 }
 
 /// 1-Click Automated Apple Developer Push Profile Builder:
@@ -175,7 +285,10 @@ pub async fn create_push_adhoc_profile(
     profiles_dir: &Path,
     log: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<VaultProfile> {
-    let token = generate_jwt(config)?;
+    if !crate::ipa::is_valid_bundle_id(&req.bundle_id) || req.device_ids.is_empty() || req.certificate_id.is_empty() {
+        return Err(anyhow!("An explicit Bundle ID, distribution certificate, and at least one registered device are required."));
+    }
+    let token = generate_jwt(config).await?;
     let client = build_client()?;
 
     // 1. Find or create Explicit Bundle ID
@@ -228,7 +341,7 @@ pub async fn create_push_adhoc_profile(
     let profile_name = format!(
         "SignStudio {} AdHoc {}",
         req.app_name,
-        chrono::Utc::now().format("%Y%m%d_%H%M")
+        &uuid::Uuid::new_v4().to_string()[..8]
     );
     log(&format!("Generating IOS_APP_ADHOC profile: {}", profile_name));
     let device_refs: Vec<Value> = req
@@ -270,15 +383,17 @@ pub async fn create_push_adhoc_profile(
         .decode(content_b64)
         .context("Failed decoding profileContent base64")?;
 
-    let safe_file = format!(
-        "{}_AdHoc.mobileprovision",
-        req.bundle_id.replace('.', "_")
-    );
-    let save_path = profiles_dir.join(safe_file);
-    fs::write(&save_path, raw_bytes)?;
-    log(&format!("Saved new profile to {:?}", save_path));
-
-    let parsed = inspect_mobileprovision(&save_path, None)?;
+    let mut temp = tempfile::NamedTempFile::new_in(profiles_dir)?;
+    temp.write_all(&raw_bytes)?;
+    temp.flush()?;
+    let mut parsed = inspect_mobileprovision(temp.path(), None)?;
+    if req.enable_push && parsed.aps_environment.is_none() {
+        return Err(anyhow!("Apple returned a profile without Push Notifications. Check the capability for this Bundle ID in Apple Developer."));
+    }
+    let path = profiles_dir.join(format!("{}.mobileprovision", parsed.id));
+    temp.persist_noclobber(&path).map_err(|e| e.error)?;
+    parsed.file_path = path.to_string_lossy().into_owned();
+    log(&format!("Saved new profile to {:?}", path));
     if !req.app_group_id.trim().is_empty() && parsed.app_groups.is_empty() {
         log("Note: Apple's App Store Connect API enabled App Groups capability, but linking a specific group.* container requires assigning it once in Apple Developer Portal -> Identifiers.");
     }
@@ -292,8 +407,8 @@ async fn find_or_create_bundle_id(
     name: &str,
 ) -> Result<String> {
     let query = format!("/bundleIds?filter[identifier]={}", identifier);
-    if let Ok(existing) = asc_request(client, token, reqwest::Method::GET, &query, None).await {
-        if let Some(arr) = existing.get("data").and_then(|v| v.as_array()) {
+    let existing = asc_request(client, token, reqwest::Method::GET, &query, None).await?;
+    if let Some(arr) = existing.get("data").and_then(|v| v.as_array()) {
             for item in arr {
                 let id_str = item
                     .get("attributes")
@@ -306,7 +421,6 @@ async fn find_or_create_bundle_id(
                     }
                 }
             }
-        }
     }
 
     let body = json!({

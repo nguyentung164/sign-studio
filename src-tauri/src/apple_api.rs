@@ -18,7 +18,46 @@ use zeroize::Zeroizing;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const ASC_BASE: &str = "https://api.appstoreconnect.apple.com/v1";
+#[cfg(not(test))]
+fn asc_base() -> &'static str {
+    "https://api.appstoreconnect.apple.com/v1"
+}
+
+#[cfg(test)]
+static TEST_BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn asc_base() -> &'static str {
+    TEST_BASE.get().expect("Apple API tests must use a local server")
+}
+
+#[derive(Debug)]
+struct AscError {
+    status: reqwest::StatusCode,
+    detail: String,
+}
+
+impl std::fmt::Display for AscError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Apple ({}): {}", self.status, self.detail)
+    }
+}
+
+impl std::error::Error for AscError {}
+
+fn asc_error(status: reqwest::StatusCode, body: &str) -> AscError {
+    let details = serde_json::from_str::<Value>(body).ok()
+        .and_then(|json| json["errors"].as_array().map(|errors| {
+            errors.iter().filter_map(|e| e["detail"].as_str().or(e["title"].as_str()))
+                .collect::<Vec<_>>().join(" ")
+        }))
+        .filter(|details| !details.is_empty());
+    AscError { status, detail: details.unwrap_or_else(|| body.to_owned()) }
+}
+
+fn is_conflict(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<AscError>().is_some_and(|e| e.status == reqwest::StatusCode::CONFLICT)
+}
 
 #[derive(Serialize)]
 struct AscClaims<'a> {
@@ -86,7 +125,7 @@ async fn asc_request(
     path: &str,
     body: Option<Value>,
 ) -> Result<Value> {
-    let url = format!("{}{}", ASC_BASE, path);
+    let url = format!("{}{}", asc_base(), path);
     let mut req = client.request(method, &url).bearer_auth(token);
     if let Some(b) = body {
         req = req.json(&b);
@@ -95,7 +134,7 @@ async fn asc_request(
     let status = resp.status();
     let text = resp.text().await?;
     if !status.is_success() {
-        return Err(anyhow!("App Store Connect API ({}): {}", status, text));
+        return Err(asc_error(status, &text).into());
     }
     if text.is_empty() {
         return Ok(Value::Null);
@@ -121,7 +160,7 @@ async fn list_resources(client: &Client, token: &str, first: &str) -> Result<Vec
         let page = response["data"].as_array().context("Apple did not return a resource list")?;
         result.extend(page.iter().cloned());
         let Some(next) = response["links"]["next"].as_str() else { return Ok(result); };
-        let next = next.strip_prefix(ASC_BASE).filter(|p| p.starts_with('/'))
+        let next = next.strip_prefix(asc_base()).filter(|p| p.starts_with('/'))
             .context("Apple returned an unexpected pagination URL")?;
         path = next.to_owned();
     }
@@ -274,6 +313,84 @@ mod tests {
         assert_eq!(request.certificate_request_info.subject_public_key_info.subject_public_key.octet_bytes(), &key.public_key_data()[..]);
         assert!(request.signature.octet_bytes().len() >= 256);
     }
+
+    /// Serves `/bundleIds` like Apple: IDs containing "taken" belong to another team.
+    fn serve_bundle_ids(listener: std::net::TcpListener, requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let mut owned: Vec<String> = vec!["com.mine.app.extra".into()];
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut received = Vec::new();
+            let (head, body) = loop {
+                let mut chunk = [0; 4096];
+                let count = stream.read(&mut chunk).unwrap();
+                received.extend_from_slice(&chunk[..count]);
+                let text = String::from_utf8_lossy(&received).into_owned();
+                let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                let length = head.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length: ")
+                    .and_then(|value| value.parse::<usize>().ok())).unwrap_or(0);
+                if body.len() >= length { break (head.to_owned(), body.to_owned()); }
+            };
+            let record = |id: &str| json!({"id": format!("res-{id}"), "attributes": {"identifier": id}});
+            let (status, response) = if head.starts_with("GET") {
+                let wanted = head.split("filter[identifier]=").nth(1).unwrap().split(' ').next().unwrap();
+                requests.lock().unwrap().push(format!("GET {wanted}"));
+                let found: Vec<_> = owned.iter().filter(|id| id.starts_with(wanted)).map(|id| record(id)).collect();
+                ("200 OK", json!({"data": found}))
+            } else {
+                let json: Value = serde_json::from_str(&body).unwrap();
+                let id = json["data"]["attributes"]["identifier"].as_str().unwrap().to_owned();
+                requests.lock().unwrap().push(format!("POST {id}"));
+                assert_eq!(json["data"]["attributes"]["name"], "My App 2");
+                if id.ends_with("taken") {
+                    ("409 Conflict", json!({"errors": [{"title": "Invalid", "detail": format!("An App ID with Identifier '{id}' is not available.")}]}))
+                } else if id.ends_with("denied") {
+                    ("403 Forbidden", json!({"errors": [{"detail": "The key has no access."}]}))
+                } else {
+                    owned.push(id.clone());
+                    ("201 Created", json!({"data": record(&id)}))
+                }
+            };
+            let response = response.to_string();
+            write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn bundle_id_falls_back_to_a_stable_team_specific_id() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        TEST_BASE.set(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = requests.clone();
+        std::thread::spawn(move || serve_bundle_ids(listener, log));
+        let client = Client::builder().no_proxy().build().unwrap();
+        let choose = |id: &'static str, team: &'static str| choose_bundle_id(&client, "token", id, "My App™ 2", team);
+
+        // An available ID is registered unchanged, and a longer existing ID is not mistaken for it.
+        assert_eq!(choose("com.mine.app", "TEAM1").await.unwrap(), "com.mine.app");
+        assert_eq!(choose("com.mine.app", "TEAM1").await.unwrap(), "com.mine.app");
+        assert_eq!(requests.lock().unwrap().iter().filter(|r| r.starts_with("POST")).count(), 1);
+
+        // Another team's ID gets a suffix, and the next install reuses it without creating anything.
+        assert_eq!(choose("com.other.taken", "TEAM1").await.unwrap(), "com.other.taken.TEAM1");
+        requests.lock().unwrap().clear();
+        assert_eq!(choose("com.other.taken", "TEAM1").await.unwrap(), "com.other.taken.TEAM1");
+        assert!(requests.lock().unwrap().iter().all(|r| r.starts_with("GET")));
+
+        // Without a team ID, or for other failures, Apple's explanation is reported.
+        let error = choose("com.third.taken", "").await.unwrap_err().to_string();
+        assert_eq!(error, "Apple (409 Conflict): An App ID with Identifier 'com.third.taken' is not available.");
+        requests.lock().unwrap().clear();
+        let error = choose("com.denied", "TEAM1").await.unwrap_err().to_string();
+        assert_eq!(error, "Apple (403 Forbidden): The key has no access.");
+        assert_eq!(requests.lock().unwrap().iter().filter(|r| r.starts_with("POST")).count(), 1);
+    }
+
+    #[test]
+    fn apple_names_contain_only_accepted_characters() {
+        assert_eq!(apple_name("  RyukGram+ (Beta) "), "RyukGram Beta");
+        assert_eq!(apple_name("微信"), "App");
+        assert_eq!(apple_name(&"a".repeat(80)).len(), 40);
+    }
 }
 
 /// 1-Click Automated Apple Developer Push Profile Builder:
@@ -330,9 +447,8 @@ pub async fn create_push_adhoc_profile(
         });
         // Ignore 409 Conflict if capability is already enabled
         if let Err(e) = asc_request(&client, &token, reqwest::Method::POST, "/bundleIdCapabilities", Some(cap_body)).await {
-            let msg = e.to_string();
-            if !msg.contains("409") && !msg.contains("already") {
-                log(&format!("Note enabling {}: {}", cap, msg));
+            if !is_conflict(&e) {
+                log(&format!("Note enabling {}: {}", cap, e));
             }
         }
     }
@@ -340,7 +456,7 @@ pub async fn create_push_adhoc_profile(
     // 3. Create Ad Hoc Profile (unique timestamped name avoids 409 Conflict on regeneration)
     let profile_name = format!(
         "SignStudio {} AdHoc {}",
-        req.app_name,
+        apple_name(&req.app_name),
         &uuid::Uuid::new_v4().to_string()[..8]
     );
     log(&format!("Generating IOS_APP_ADHOC profile: {}", profile_name));
@@ -388,7 +504,11 @@ pub async fn create_push_adhoc_profile(
     temp.flush()?;
     let mut parsed = inspect_mobileprovision(temp.path(), None)?;
     if req.enable_push && parsed.aps_environment.is_none() {
-        return Err(anyhow!("Apple returned a profile without Push Notifications. Check the capability for this Bundle ID in Apple Developer."));
+        if req.push_optional {
+            log("Note: Apple returned a profile without Push Notifications.");
+        } else {
+            return Err(anyhow!("Apple returned a profile without Push Notifications. Check the capability for this Bundle ID in Apple Developer."));
+        }
     }
     let path = profiles_dir.join(format!("{}.mobileprovision", parsed.id));
     temp.persist_noclobber(&path).map_err(|e| e.error)?;
@@ -400,44 +520,69 @@ pub async fn create_push_adhoc_profile(
     Ok(parsed)
 }
 
-async fn find_or_create_bundle_id(
-    client: &Client,
-    token: &str,
-    identifier: &str,
-    name: &str,
-) -> Result<String> {
-    let query = format!("/bundleIds?filter[identifier]={}", identifier);
-    let existing = asc_request(client, token, reqwest::Method::GET, &query, None).await?;
-    if let Some(arr) = existing.get("data").and_then(|v| v.as_array()) {
-            for item in arr {
-                let id_str = item
-                    .get("attributes")
-                    .and_then(|a| a.get("identifier"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                if id_str == identifier {
-                    if let Some(rid) = item.get("id").and_then(|v| v.as_str()) {
-                        return Ok(rid.to_string());
-                    }
-                }
-            }
-    }
+/// Apple only accepts ASCII letters, digits and spaces in App ID names.
+fn apple_name(name: &str) -> String {
+    let cleaned: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' }).collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() { "App".into() } else { cleaned.chars().take(40).collect() }
+}
 
+/// Returns the Bundle ID to sign with. App IDs are unique across all Apple teams, so an ID owned by
+/// another developer is replaced with the same ID plus this team's ID.
+pub async fn resolve_bundle_id(config: &AscConfig, identifier: &str, name: &str, team_id: &str) -> Result<String> {
+    let token = generate_jwt(config).await?;
+    choose_bundle_id(&build_client()?, &token, identifier, name, team_id).await
+}
+
+async fn choose_bundle_id(client: &Client, token: &str, identifier: &str, name: &str, team_id: &str) -> Result<String> {
+    if find_bundle_id(client, token, identifier).await?.is_some() {
+        return Ok(identifier.to_owned());
+    }
+    let alternate = (!team_id.is_empty()).then(|| format!("{identifier}.{team_id}"));
+    // Checked first so that repeat installs keep updating the same app.
+    if let Some(alternate) = &alternate {
+        if find_bundle_id(client, token, alternate).await?.is_some() {
+            return Ok(alternate.clone());
+        }
+    }
+    match (create_bundle_id(client, token, identifier, name).await, alternate) {
+        (Ok(_), _) => Ok(identifier.to_owned()),
+        (Err(error), Some(alternate)) if is_conflict(&error) => {
+            create_bundle_id(client, token, &alternate, name).await?;
+            Ok(alternate)
+        }
+        (Err(error), _) => Err(error),
+    }
+}
+
+async fn find_bundle_id(client: &Client, token: &str, identifier: &str) -> Result<Option<String>> {
+    // The filter also returns longer identifiers, so compare the exact value.
+    let query = format!("/bundleIds?limit=200&filter[identifier]={identifier}");
+    Ok(list_resources(client, token, &query).await?.iter()
+        .find(|item| item["attributes"]["identifier"].as_str() == Some(identifier))
+        .and_then(|item| item["id"].as_str())
+        .map(str::to_owned))
+}
+
+async fn create_bundle_id(client: &Client, token: &str, identifier: &str, name: &str) -> Result<String> {
     let body = json!({
         "data": {
             "type": "bundleIds",
             "attributes": {
                 "identifier": identifier,
-                "name": name,
+                "name": apple_name(name),
                 "platform": "IOS"
             }
         }
     });
     let created = asc_request(client, token, reqwest::Method::POST, "/bundleIds", Some(body)).await?;
-    created
-        .get("data")
-        .and_then(|d| d.get("id"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+    created["data"]["id"].as_str().map(str::to_owned)
         .ok_or_else(|| anyhow!("Missing bundleId id in Apple response"))
+}
+
+async fn find_or_create_bundle_id(client: &Client, token: &str, identifier: &str, name: &str) -> Result<String> {
+    match find_bundle_id(client, token, identifier).await? {
+        Some(id) => Ok(id),
+        None => create_bundle_id(client, token, identifier, name).await,
+    }
 }

@@ -240,6 +240,8 @@ pub struct CreatePushProfileRequest {
     pub enable_push: bool,
     pub enable_communication: bool,
     pub enable_time_sensitive: bool,
+    #[serde(default)]
+    pub push_optional: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -249,9 +251,9 @@ pub struct PrepareAppleSigningRequest {
     pub bundle_id: String,
     pub device_udids: Vec<String>,
     pub preferred_cert_id: Option<String>,
-    pub register_missing: bool,
-    pub create_certificate: bool,
-    pub enable_push: bool,
+    /// Sign with a team-specific Bundle ID when Apple refuses the original one.
+    pub allow_bundle_change: bool,
+    pub rich_notifications: bool,
 }
 
 #[derive(Debug, Serialize)]

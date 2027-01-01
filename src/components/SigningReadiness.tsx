@@ -3,13 +3,12 @@ import { AlertTriangle, CheckCircle2, ChevronDown, LoaderCircle, RefreshCw, Smar
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { formatBytes } from "../lib/api";
 import { useI18n } from "../lib/i18n";
-import type { BatchJobResult, DeviceInfo, DeviceProgress, InstallGuidance, PreflightIssue, PrepareAppleSigningRequest, QueueItem, SigningOptions } from "../types";
-import { TonalCheckbox } from "./FormControls";
+import { canSignAutomatically, type BatchJobResult, type DeviceInfo, type DeviceProgress, type InstallGuidance, type PreflightIssue, type QueueItem, type SigningOptions } from "../types";
 import { GuidedSigningSetup } from "./GuidedSigningSetup";
 
 const action = "rounded-lg bg-[#282e40] px-3 py-1.5 text-xs font-semibold text-slate-100 hover:bg-[#333c55] disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer";
-const primary = "rounded-xl bg-indigo-500 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-400 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer";
-const card = "rounded-[14px] bg-[#181c27] p-3.5 text-xs space-y-2.5";
+const primary = "rounded-lg bg-indigo-500 px-4 py-1.5 text-[13px] font-semibold text-white hover:bg-indigo-400 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer";
+const card = "rounded-[14px] bg-[#181c27] p-3 text-xs space-y-2";
 
 export interface SigningReadinessProps {
   issues: PreflightIssue[] | null;
@@ -31,18 +30,12 @@ export interface SigningReadinessProps {
   onPatchOptions: (patch: Partial<SigningOptions>) => void;
   onRun: () => Promise<void>;
   onRetry: (udids: string[], replace: boolean, verifyFirst: boolean) => Promise<void>;
-  onPrepare: (request: PrepareAppleSigningRequest) => Promise<void>;
   onError: (error: string) => void;
 }
 
 export function SigningReadiness({ item, ...props }: SigningReadinessProps & { item: QueueItem }) {
   const { t, lang } = useI18n();
-  const [setup, setSetup] = useState<"existing" | "apple" | "prepare" | null>(null);
-  const [registerMissing, setRegisterMissing] = useState(false);
-  const [createCertificate, setCreateCertificate] = useState(false);
-  const [enablePush, setEnablePush] = useState(false);
-  const [preparing, setPreparing] = useState(false);
-  const [setupError, setSetupError] = useState<string | null>(null);
+  const [setup, setSetup] = useState<"existing" | "apple" | null>(null);
   const [expandedConflicts, setExpandedConflicts] = useState<string[]>([]);
   const [expiredRetry, setExpiredRetry] = useState<string | null>(null);
   const { issues, error, result, selectedDevices, guidance, progress } = props;
@@ -59,10 +52,10 @@ export function SigningReadiness({ item, ...props }: SigningReadinessProps & { i
   const exportOnly = mode === "export_ipa" || (mode === "ad_hoc_sign" && selectedDevices.length === 0);
   const requiresSigning = mode === "certificate_sign" || mode === "export_ipa";
   const credentialsHelp = requiresSigning && issues?.some((i) => i.code.startsWith("cert_") || i.code.startsWith("profile_"));
-  const bundleId = item.options.bundleIdMode === "custom" ? item.options.customBundleId?.trim() ?? "" : item.ipa.bundleId;
   const targetsReady = selectedDevices.length > 0 && selectedDevices.every((device) => device.paired);
-  const canPrepare = targetsReady && !issues?.some(({ code }) =>
-    code === "bundle_invalid" || code === "ipa_encrypted" || code === "target_os");
+  const automatic = targetsReady && canSignAutomatically(mode, issues, props.hasAppleConfig, selectedDevices.length);
+  // Once Apple is connected, installs sign themselves. Exporting without a device still needs files.
+  const manualSigning = credentialsHelp && !automatic && (!props.hasAppleConfig || exportOnly);
   const hasChanges = item.options.bundleIdMode === "custom" || item.options.tweaks.length > 0 || item.options.sideloadSpoofer
     || item.options.customDisplayName || item.options.customVersion || item.options.customMinIos
     || item.options.customIconPath || item.options.outputDir || item.options.enableFileSharing;
@@ -71,39 +64,15 @@ export function SigningReadiness({ item, ...props }: SigningReadinessProps & { i
   const visibleIssues = issues?.filter(({ code }) => {
     if (code === "target_missing" || code === "target_unpaired") return false;
     const signingIssue = code.startsWith("cert_") || code.startsWith("profile_");
-    return !signingIssue || ((!showDirect && targetsReady) || exportOnly);
+    return !signingIssue || (manualSigning && ((!showDirect && targetsReady) || exportOnly));
   });
   const deviceName = (udid: string) => props.devices.find((device) => device.udid === udid)?.name ?? udid;
   const retryable = result?.devices.filter((device) => device.error && !device.conflict) ?? [];
-  const busy = props.busy || preparing;
+  const busy = props.busy;
   const targetNames = selectedDevices.map((device) => device.name);
   const taskName = targetNames.length === 1 ? targetNames[0] : `${targetNames.length} ${t("btn_devices_unit")}`;
 
-  const prepare = async () => {
-    setPreparing(true);
-    setSetupError(null);
-    try {
-      await props.onPrepare({
-        appName: item.ipa.displayName,
-        bundleId,
-        deviceUdids: selectedDevices.map((device) => device.udid),
-        preferredCertId: item.options.certId,
-        registerMissing,
-        createCertificate,
-        enablePush,
-      });
-      setSetup(null);
-    } catch (error) {
-      setSetupError(String(error));
-    } finally {
-      setPreparing(false);
-    }
-  };
-
-  const setupLink = (next: typeof setup) => {
-    setSetupError(null);
-    setSetup((current) => current === next ? null : next);
-  };
+  const setupLink = (next: typeof setup) => setSetup((current) => current === next ? null : next);
 
   return (
     <>
@@ -169,22 +138,29 @@ export function SigningReadiness({ item, ...props }: SigningReadinessProps & { i
           </div>
         )}
 
-        {credentialsHelp && (
+        {automatic && item.status !== "running" && (
+          <p className="leading-relaxed text-slate-300">
+            {guidance?.signingPair ? `${t("guide_auto_matching")} ${guidance.signingPair.profile}` : t("guide_auto_hint")}
+            {!guidance?.signingPair && item.options.bundleIdMode === "preserve_original" && ` ${t("guide_auto_bundle")}`}
+          </p>
+        )}
+
+        {manualSigning && (
           <div className="flex flex-wrap gap-2">
             {guidance?.signingPair && <button type="button" className={action} disabled={busy} onClick={() => {
               const { certId, profileId } = guidance.signingPair!;
               props.onPatchOptions({ certId, profileId, keychainIdentity: null });
               setSetup(null);
             }}>{t("guide_use_matching")} · {guidance.signingPair.profile}</button>}
+            {!props.hasAppleConfig && <button type="button" className={action} disabled={busy} aria-expanded={setup === "apple"}
+              onClick={() => setupLink("apple")}>{t("guide_setup_first")}</button>}
             <button type="button" className={action} disabled={busy} aria-expanded={setup === "existing"} onClick={() => setupLink("existing")}>{t("guide_use_existing")}</button>
-            {canPrepare && <button type="button" className={action} disabled={busy} aria-expanded={setup === "apple" || setup === "prepare"}
-              onClick={() => setupLink(props.hasAppleConfig ? "prepare" : "apple")}>{t(props.hasAppleConfig ? "readiness_create_profile" : "guide_setup_first")}</button>}
           </div>
         )}
 
-        {requiresSigning && (setup === "existing" || setup === "apple") && (
+        {requiresSigning && setup && (setup === "existing" ? manualSigning : !props.hasAppleConfig) && (
           <GuidedSigningSetup key={setup} mode={setup} disabled={busy} onRefresh={props.onRefreshVault}
-            onCancel={() => setSetup(null)} onConnected={() => setSetup("prepare")}
+            onCancel={() => setSetup(null)} onConnected={() => setSetup(null)}
             onImported={(certId, profileId, finished) => {
               const patch: Partial<SigningOptions> = {};
               if (certId) { patch.certId = certId; patch.keychainIdentity = null; }
@@ -194,23 +170,7 @@ export function SigningReadiness({ item, ...props }: SigningReadinessProps & { i
             }} />
         )}
 
-        {setup === "prepare" && credentialsHelp && canPrepare && props.hasAppleConfig && (
-          <div className="space-y-2 rounded-xl bg-[#11141c] p-3">
-            <p className="break-words font-semibold text-slate-200">{bundleId} <span className="font-normal text-slate-400">· {targetNames.join(", ")}</span></p>
-            <div className="grid gap-2">
-              <TonalCheckbox checked={registerMissing} disabled={busy} onChange={setRegisterMissing} label={t("readiness_register_missing")} />
-              <TonalCheckbox checked={createCertificate} disabled={busy} onChange={setCreateCertificate} label={t("readiness_allow_certificate")} />
-              <TonalCheckbox checked={enablePush} disabled={busy} onChange={setEnablePush} label={t("readiness_enable_push")} />
-            </div>
-            {setupError && <p className="break-words text-rose-300" role="alert">{setupError}</p>}
-            <div className="flex justify-end gap-2">
-              <button type="button" className={action} disabled={busy} onClick={() => setSetup(null)}>{t("cancel")}</button>
-              <button type="button" className={primary} disabled={busy} onClick={() => void prepare()}>{t(preparing ? "readiness_creating" : "readiness_create_profile")}</button>
-            </div>
-          </div>
-        )}
-
-        {props.canRun && !issues?.length && issues && !error && (
+        {props.canRun && issues && (automatic || issues.length === 0) && !error && (
           <div className="flex flex-wrap items-center gap-2">
             <button type="button" className={primary} disabled={busy} onClick={() => void props.onRun()}>
               {exportOnly ? t("guide_export") : `${t("guide_install_on")} ${taskName}`}
@@ -221,7 +181,7 @@ export function SigningReadiness({ item, ...props }: SigningReadinessProps & { i
         {(item.status === "running" || (props.busy && result && Object.values(progress ?? {}).some((stage) => !["waiting", "done", "failed"].includes(stage.stage)))) && (
           <div className="space-y-2 rounded-xl bg-[#11141c] p-3" aria-live="polite">
             <p className="flex items-center gap-2 font-semibold text-slate-100"><LoaderCircle className="size-3.5 animate-spin text-indigo-300" />
-              {t(item.stage === "sign" ? "guide_signing" : "guide_working")}
+              {t(item.stage === "apple" ? "guide_apple" : item.stage === "sign" ? "guide_signing" : "guide_working")}
             </p>
             {Object.entries(progress ?? {}).map(([udid, update]) => (
               <div key={udid} className="space-y-1">

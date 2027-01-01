@@ -33,12 +33,13 @@ requires WebKitGTK 4.1 for the desktop interface.
 - **GitHub IPA Builder:**
   - **Local Release Builder**: paste any GitHub release URL (e.g. `https://github.com/mumuisdog/ThreadsPulse/releases/tag/v1.38.0`), pick `.deb`/tweak assets + decrypted base IPA (local or URL), build & queue in 1 click.
   - **GitHub Actions Remote**: trigger `workflow_dispatch`, monitor runs, and download `.ipa` artifacts directly.
-- **1-Click Push Profile Creator (App Store Connect API `.p8`):**
-  - Generate Explicit Bundle ID + Push + App Groups + Communication + Ad Hoc `.mobileprovision` directly from SignStudio without opening Apple Developer Portal.
+- **Automatic signing (App Store Connect API `.p8`):**
+  - Connect a Team Key once. Each install reuses a matching profile or creates one for the app and devices. It registers devices and creates a certificate when needed. If another developer owns the Bundle ID, SignStudio adds your team ID to it.
+  - Advanced: generate Explicit Bundle ID + Push + App Groups + Communication + Ad Hoc `.mobileprovision` directly from SignStudio without opening Apple Developer Portal.
 - **Device Manager:**
   - Inspect connected USB/Wi-Fi devices, copy UDIDs, list or uninstall apps, and capture crash console logs (syslog).
 - **Guided install:** Check the Bundle ID, signing identity, profile and target devices before packaging. Retry only failed installations for up to 30 minutes using the signed IPA. Replacing a conflicting app requires a separate confirmation for that device.
-- **Signing setup:** Connect an App Store Connect Team Key once to prepare a distribution identity and device profile. Signing secrets use macOS Keychain, Windows Credential Manager, or a Secret Service provider on Linux.
+- **Signing setup:** Connect an App Store Connect Team Key once so installs can prepare the distribution identity and device profile automatically. Signing secrets use macOS Keychain, Windows Credential Manager, or a Secret Service provider on Linux.
 
 ## Development
 ```bash

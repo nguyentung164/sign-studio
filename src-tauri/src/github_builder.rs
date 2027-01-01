@@ -288,7 +288,12 @@ pub async fn build_ipa_locally_from_github(
     // 2. Download selected GitHub tweak assets
     let mut tweaks: Vec<TweakItem> = Vec::new();
     for url in &req.asset_urls {
-        let downloaded = download_file(url, &dl_dir, None, github_token, log).await?;
+        // Entries without a web address are files the user added from this computer.
+        let downloaded = if url.starts_with("https://") || url.starts_with("http://") {
+            download_file(url, &dl_dir, None, github_token, log).await?
+        } else {
+            PathBuf::from(url)
+        };
         let fname = downloaded
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -330,6 +335,10 @@ pub async fn build_ipa_locally_from_github(
         inj.copied_bundles.len(),
         inj.copied_extensions.len()
     ));
+
+    if !inj.missing_libraries.is_empty() {
+        return Err(anyhow!("MISSING_LIBRARIES:{}", inj.missing_libraries.join(", ")));
+    }
 
     // 4. Package output IPA
     let out_name = req

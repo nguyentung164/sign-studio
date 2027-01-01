@@ -764,6 +764,7 @@ async fn prepare_apple_signing(
     let mut missing = Vec::new();
     for udid in &request.device_udids {
         if let Some(device) = registered.iter().find(|device| device.udid.eq_ignore_ascii_case(udid)) {
+            ensure!(device.status != "PROCESSING", "Apple is still processing '{}'. Try again later.", device.name);
             ensure!(device.status == "ENABLED", "Enable '{}' in Apple Developer before generating a profile.", device.name);
             if !device_ids.contains(&device.id) {
                 device_ids.push(device.id.clone());
@@ -772,8 +773,6 @@ async fn prepare_apple_signing(
             missing.push(udid);
         }
     }
-    ensure!(missing.is_empty() || request.register_missing,
-        "Some selected devices are unregistered. Allow registration for these devices and retry.");
     let connected = if missing.is_empty() { Vec::new() } else { devices::list_devices().await? };
     let missing = missing.into_iter().map(|udid| {
         connected.iter().find(|device| device.udid.eq_ignore_ascii_case(udid))
@@ -803,8 +802,7 @@ async fn prepare_apple_signing(
     let (certificate, certificate_id) = if let Some(existing) = existing {
         existing
     } else {
-        ensure!(request.create_certificate,
-            "No usable local distribution identity matches this team. Import a matching .p12 or allow SignStudio to create a certificate.");
+        emit_log(app, "info", None, "apple-api", "No matching certificate on this computer. Creating an Apple Distribution certificate...");
         let (remote, key_id) = apple_api::get_or_create_distribution_certificate(config, &remote_certs).await?;
         let bytes = remote.certificate_content.context("Apple response has no certificate data")?;
         let certificate = x509_certificate::CapturedX509Certificate::from_der(bytes.as_slice())?;
@@ -823,20 +821,36 @@ async fn prepare_apple_signing(
         }
     };
 
+    let log = |message: &str| emit_log(app, "info", None, "apple-api", message);
+    let bundle_id = if request.allow_bundle_change {
+        apple_api::resolve_bundle_id(config, &request.bundle_id, &request.app_name, &certificate.team_id).await?
+    } else {
+        request.bundle_id.clone()
+    };
+    if bundle_id != request.bundle_id {
+        log(&format!("{} belongs to another developer. Using {bundle_id}.", request.bundle_id));
+    }
+    if let Some(profile) = storage.snapshot().profiles.into_iter()
+        .find(|profile| preflight::profile_covers(profile, &certificate, &bundle_id, &request.device_udids)) {
+        log(&format!("Reusing profile {}", profile.name));
+        return Ok(PreparedAppleSigning { certificate, profile });
+    }
+
     for device in missing {
-        device_ids.push(apple_api::register_asc_device(config, &device.name, &device.udid).await?.id);
+        log(&format!("Registering {} with Apple", device.name));
+        let registered = apple_api::register_asc_device(config, &device.name, &device.udid).await?;
+        ensure!(registered.status == "ENABLED",
+            "'{}' is registered, but Apple is still processing it. Try again later.", device.name);
+        device_ids.push(registered.id);
     }
     let profile_request = CreatePushProfileRequest {
-        app_name: request.app_name, bundle_id: request.bundle_id, certificate_id, device_ids,
-        app_group_id: String::new(), enable_push: request.enable_push, enable_communication: false,
-        enable_time_sensitive: false,
+        app_name: request.app_name, bundle_id, certificate_id, device_ids,
+        app_group_id: String::new(), enable_push: true, push_optional: true,
+        enable_communication: request.rich_notifications,
+        enable_time_sensitive: request.rich_notifications,
     };
-    let log = |message: &str| emit_log(app, "info", None, "apple-api", message);
     let profile = apple_api::create_push_adhoc_profile(config, &profile_request, &storage.profiles_dir(), &log).await?;
-    ensure!(profile.certificate_fingerprints.iter().any(|hash| {
-        hash.eq_ignore_ascii_case(&certificate.fingerprint_sha256)
-            || certificate.source == "keychain" && hash.eq_ignore_ascii_case(&certificate.sha1)
-    }), "Apple returned a profile for a different signing certificate.");
+    ensure!(preflight::authorizes(&profile, &certificate), "Apple returned a profile for a different signing certificate.");
     let profile = storage.add_profile(profile)?;
     Ok(PreparedAppleSigning { certificate, profile })
 }
@@ -1244,6 +1258,18 @@ mod tests {
             &ipa, &options, &["other".into()], std::slice::from_ref(&valid_cert),
             std::slice::from_ref(&valid_prof),
         ).is_none());
+        let covers = |profile: &VaultProfile, bundle: &str, target: &str| {
+            preflight::profile_covers(profile, &valid_cert, bundle, &[target.into()])
+        };
+        assert!(covers(&valid_prof, "com.test.app", "udid1"));
+        assert!(!covers(&valid_prof, "com.test.app", "other"));
+        assert!(!covers(&valid_prof, "com.test.app.TEAM123456", "udid1"));
+        let mut unusable = valid_prof.clone();
+        unusable.certificate_fingerprints = vec!["different".into()];
+        assert!(!covers(&unusable, "com.test.app", "udid1"));
+        unusable = valid_prof.clone();
+        unusable.expires_at = "2001-01-01T00:00:00Z".into();
+        assert!(!covers(&unusable, "com.test.app", "udid1"));
         let mut wrong_profile = valid_prof.clone();
         wrong_profile.certificate_fingerprints = vec!["different".into()];
         wrong_profile.bundle_id_pattern = "com.example.*".into();
@@ -1451,6 +1477,26 @@ mod tests {
             &|_| {},
         )
         .unwrap();
+
+        // The hook runtime was not available, so the result reports it.
+        assert_eq!(res.missing_libraries, ["CydiaSubstrate.framework"]);
+        let inject = |tweak: &Path| {
+            let item = TweakItem { path: tweak.to_string_lossy().into_owned(), name: "x".into(), kind: "dylib".into() };
+            injector::inject_tweaks(&app_dir, &[item], &HookFramework::None, false, &cache_dir, false, &|_| {})
+                .unwrap().missing_libraries
+        };
+        let dependent = tmp.path().join("Dependent.dylib");
+        fs::write(&dependent, make_macho64()).unwrap();
+        injector::insert_macho_load_dylib(&dependent, "@rpath/Orion.framework/Orion").unwrap();
+        injector::insert_macho_load_dylib(&dependent, "/usr/lib/libobjc.A.dylib").unwrap();
+        assert_eq!(inject(&dependent), ["Orion.framework"]);
+        fs::create_dir_all(app_dir.join("Frameworks/Orion.framework")).unwrap();
+        fs::write(app_dir.join("Frameworks/Orion.framework/Orion"), make_macho64()).unwrap();
+        assert!(inject(&dependent).is_empty());
+        let rootful = tmp.path().join("Rootful.dylib");
+        fs::write(&rootful, make_macho64()).unwrap();
+        injector::insert_macho_load_dylib(&rootful, "/Library/Frameworks/A.framework/A").unwrap();
+        assert_eq!(inject(&rootful), ["A.framework"]);
 
         assert!(res.injected_dylibs.contains(&"SampleTweak.dylib".to_string()));
         assert!(res.copied_bundles.contains(&"SampleTweak.bundle".to_string()));

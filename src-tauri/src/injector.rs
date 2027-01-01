@@ -37,6 +37,8 @@ pub struct InjectionResult {
     pub injected_dylibs: Vec<String>,
     pub copied_bundles: Vec<String>,
     pub copied_extensions: Vec<String>,
+    /// Libraries the injected tweaks need at launch but the app does not contain.
+    pub missing_libraries: Vec<String>,
 }
 
 /// Pure-Rust tweak injector: extracts .deb / .zip / .dylib / .framework, copies assets,
@@ -54,6 +56,7 @@ pub fn inject_tweaks(
         injected_dylibs: Vec::new(),
         copied_bundles: Vec::new(),
         copied_extensions: Vec::new(),
+        missing_libraries: Vec::new(),
     };
 
     if tweaks.is_empty() && !sideload_spoofer {
@@ -257,7 +260,59 @@ pub fn inject_tweaks(
         }
     }
 
+    result.missing_libraries = missing_libraries(&frameworks_dir, &result.injected_dylibs)?;
+    if !result.missing_libraries.is_empty() {
+        log(&format!("Warning: the app will not open without {}", result.missing_libraries.join(", ")));
+    }
     Ok(result)
+}
+
+fn missing_libraries(frameworks_dir: &Path, injected: &[String]) -> Result<Vec<String>> {
+    let mut missing = Vec::new();
+    for name in injected {
+        let mut binary = frameworks_dir.join(name);
+        if let Some(stem) = name.strip_suffix(".framework") {
+            binary.push(stem);
+        }
+        let Ok(data) = fs::read(&binary) else { continue };
+        let Ok(slices) = find_macho_slices(&data) else { continue };
+        for (offset, size) in slices {
+            for library in required_libraries(&data[offset..offset + size])? {
+                // Swift runtime libraries ship with iOS. Jailbreak folders do not exist on a stock device.
+                let relative = library.strip_prefix("@rpath/").filter(|path| !path.starts_with("libswift"));
+                let absent = relative.is_some_and(|path| !frameworks_dir.join(path).exists())
+                    || library.starts_with("/Library/") || library.starts_with("/var/jb/");
+                let label = library.split('/').find(|part| part.ends_with(".framework"))
+                    .or(library.rsplit('/').next()).unwrap_or(&library).to_owned();
+                if absent && !missing.contains(&label) {
+                    missing.push(label);
+                }
+            }
+        }
+    }
+    Ok(missing)
+}
+
+/// Paths of the non-weak dynamic libraries a 64-bit Mach-O slice loads.
+fn required_libraries(slice: &[u8]) -> Result<Vec<String>> {
+    const LC_LOAD_DYLIB: u32 = 0xc;
+    const LC_REEXPORT_DYLIB: u32 = 0x8000_001f;
+    let word = |at: usize| -> Result<u32> {
+        let bytes = slice.get(at..at + 4).context("Truncated Mach-O load commands")?;
+        Ok(u32::from_le_bytes(bytes.try_into()?))
+    };
+    let mut libraries = Vec::new();
+    let mut cursor = 32;
+    for _ in 0..word(16)? {
+        let (command, size) = (word(cursor)?, word(cursor + 4)? as usize);
+        let bytes = slice.get(cursor..cursor + size).filter(|_| size >= 8).context("Invalid Mach-O load command")?;
+        if matches!(command, LC_LOAD_DYLIB | LC_REEXPORT_DYLIB) {
+            let name = bytes.get(word(cursor + 8)? as usize..).and_then(read_cstr);
+            libraries.extend(name);
+        }
+        cursor += size;
+    }
+    Ok(libraries)
 }
 
 fn find_cached_framework(cache_dir: &Path, name: &str) -> Option<PathBuf> {

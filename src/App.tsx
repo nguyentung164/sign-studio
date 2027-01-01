@@ -4,6 +4,8 @@ import { ask } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
+  CheckCircle2,
+  Cloud,
   Download,
   Loader2,
   Play,
@@ -13,24 +15,25 @@ import {
   Sparkles,
   Terminal,
 } from "lucide-react";
+import { AppleAccountDialog } from "./components/AppleAccountDialog";
 import { AppUpdateDialog } from "./components/AppUpdateDialog";
 import { DeviceDockPicker } from "./components/DeviceDockPicker";
 import { LogDrawer } from "./components/LogDrawer";
 import { WindowControls } from "./components/WindowControls";
 import { api } from "./lib/api";
+import { rememberIpa, toBaseIpa } from "./lib/baseIpas";
 import { I18nProvider, useI18n } from "./lib/i18n";
 import { useAppUpdater } from "./lib/updater";
 import { DevicesPage } from "./pages/DevicesPage";
 import { GithubBuilderPage } from "./pages/GithubBuilderPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SignerPage } from "./pages/SignerPage";
-import { VaultPage } from "./pages/VaultPage";
 import {
+  canSignAutomatically,
   createDefaultSigningOptions,
   type AppDatabase,
   type BatchJobResult,
   type PreflightIssue,
-  type PrepareAppleSigningRequest,
   type DeviceInfo,
   type DeviceProgress,
   type DeviceProgressEvent,
@@ -43,7 +46,7 @@ import {
   type VaultCertificate,
 } from "./types";
 
-type NavTab = "signer" | "devices" | "vault" | "github" | "settings";
+type NavTab = "signer" | "devices" | "github" | "settings";
 
 function requiresNewerIos(minimum: string, installed: string): boolean {
   const version = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?$/;
@@ -96,6 +99,7 @@ function SignStudioApp() {
   const appOperation = useRef<"batch" | "update" | null>(null);
   const updater = useAppUpdater(platformInfo?.os, appOperation);
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
+  const [appleDialogOpen, setAppleDialogOpen] = useState(false);
 
   const checkForUpdate = async () => {
     if (await updater.checkNow()) setUpdateDialogOpen(true);
@@ -247,6 +251,7 @@ function SignStudioApp() {
 
         try {
           const ipa = await api.inspectIpa(path);
+          if (!ipa.isEncrypted) rememberIpa(toBaseIpa(ipa));
           const normBundle = ipa.bundleId.toLowerCase();
           if (existingBundleIds.has(normBundle)) {
             const existingByBundle = queueRef.current.find(
@@ -337,6 +342,22 @@ function SignStudioApp() {
     [allCertificates, db.profiles, db.presets, lang, notify, t]
   );
 
+  // A built IPA takes the place of the same app in the queue and keeps its options.
+  const handleAddBuiltIpa = async (path: string) => {
+    const ipa = await api.inspectIpa(path);
+    const existing = queueRef.current.find((item) => item.ipa.bundleId.toLowerCase() === ipa.bundleId.toLowerCase());
+    if (existing && !appOperation.current) {
+      setQueue((previous) => previous.map((item) => item.jobId !== existing.jobId ? item : {
+        ...item, ipa, status: "queued", stage: "ready", percent: 0, message: t("ready"), outputIpa: null,
+      }));
+      setInstallResults((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => id !== existing.jobId)));
+      setSelectedJobId(existing.jobId);
+    } else {
+      await handleAddIpas([path]);
+    }
+    setActiveTab("signer");
+  };
+
   // Native OS drag-and-drop
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -357,6 +378,7 @@ function SignStudioApp() {
           });
 
           if (ipas.length > 0) {
+            setAppleDialogOpen(false);
             await handleAddIpas(ipas);
             setActiveTab("signer");
           }
@@ -541,14 +563,66 @@ function SignStudioApp() {
     return () => { current = false; window.clearTimeout(timer); };
   }, [selectedIpa, selectedOptions, checkJob, selectedDeviceUdids, db.profiles, allCertificates]);
 
+  // Finds or creates the certificate and profile for one IPA, then returns the item ready to sign.
+  const prepareSigning = async (item: QueueItem): Promise<QueueItem> => {
+    const { ipa, options, jobId } = item;
+    const update = (patch: Partial<QueueItem>) =>
+      setQueue((previous) => previous.map((queued) => queued.jobId === jobId ? { ...queued, ...patch } : queued));
+    update({ status: "running", stage: "apple", percent: 5, message: t("guide_apple") });
+    try {
+      const { signingPair } = await api.installGuidance(ipa, options, selectedDeviceUdids, true);
+      const patch: Partial<SigningOptions> = { keychainIdentity: null };
+      if (signingPair) {
+        patch.certId = signingPair.certId;
+        patch.profileId = signingPair.profileId;
+      } else {
+        const custom = options.bundleIdMode === "custom";
+        const bundleId = custom ? options.customBundleId?.trim() ?? "" : ipa.bundleId;
+        const { certificate, profile } = await api.ascPrepareSigning({
+          appName: options.customDisplayName || ipa.displayName,
+          bundleId,
+          deviceUdids: selectedDeviceUdids,
+          preferredCertId: options.certId,
+          allowBundleChange: !custom,
+          richNotifications: ipa.plugins.some((plugin) => plugin.isNotification),
+        });
+        patch.certId = certificate.id;
+        patch.profileId = profile.id;
+        if (profile.bundleIdPattern !== bundleId) {
+          patch.bundleIdMode = "custom";
+          patch.customBundleId = profile.bundleIdPattern;
+        }
+        await refreshVault();
+      }
+      const ready: QueueItem = { ...item, status: "queued", stage: "ready", percent: 0, message: t("ready"), options: { ...options, ...patch } };
+      update(ready);
+      return ready;
+    } catch (error) {
+      update({ status: "error", stage: "apple", message: String(error) });
+      setInstallResults((previous) => ({
+        ...previous,
+        [jobId]: { jobId, outputIpa: null, error: String(error), devices: [], canRetry: false, retryUntil: null },
+      }));
+      throw error;
+    }
+  };
+
   const handleRunBatch = async (only?: QueueItem) => {
-    const jobs = only ? [only] : queue;
+    const jobs = only ? [only] : [...queue];
     if (jobs.length === 0 || appOperation.current) return;
     appOperation.current = "batch";
     setIsRunning(true);
     try {
-      for (const item of jobs) {
-        const issues = await checkJob(item.ipa, item.options);
+      setInstallResults((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => !jobs.some((job) => job.jobId === id))));
+      for (const [index, queued] of jobs.entries()) {
+        let item = queued;
+        let issues = await checkJob(item.ipa, item.options);
+        if (canSignAutomatically(item.options.signingMode, issues, !!db.ascConfig, selectedDeviceUdids.length)) {
+          setSelectedJobId(item.jobId);
+          item = await prepareSigning(item);
+          jobs[index] = item;
+          issues = await checkJob(item.ipa, item.options);
+        }
         if (issues.length > 0) {
           setSelectedJobId(item.jobId);
           setActiveTab("signer");
@@ -558,7 +632,6 @@ function SignStudioApp() {
         }
       }
       setInstallProgress((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => !jobs.some((job) => job.jobId === id))));
-      setInstallResults((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => !jobs.some((job) => job.jobId === id))));
       const requests = jobs.map((item) => ({
         jobId: item.jobId,
         ipaPath: item.ipa.path,
@@ -610,24 +683,6 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
     }
   };
 
-  const handlePrepareAppleSigning = async (item: QueueItem, request: PrepareAppleSigningRequest) => {
-    if (appOperation.current) throw new Error(t("processing_batch"));
-    appOperation.current = "batch";
-    setIsRunning(true);
-    try {
-      const { certificate, profile } = await api.ascPrepareSigning(request);
-      await refreshVault();
-      setQueue((prior) => prior.map((queued) => queued.jobId !== item.jobId ? queued : {
-        ...queued,
-        options: { ...queued.options, certId: certificate.id, profileId: profile.id, keychainIdentity: null },
-      }));
-      notify(t("readiness_profile_created"));
-    } finally {
-      appOperation.current = null;
-      setIsRunning(false);
-    }
-  };
-
   const handleSavePreset = async (
     name: string,
     matchBundleId: string,
@@ -650,7 +705,8 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
   };
 
   // Active selected profile for UDID warning checks in Dock & Devices table
-  const activeProfile = db.profiles.find((p) => p.id === selectedItem?.options.profileId) ?? null;
+  // With Apple connected, installs pick or create a profile that includes the device.
+  const activeProfile = db.ascConfig ? null : db.profiles.find((p) => p.id === selectedItem?.options.profileId) ?? null;
 
   const noDeviceNeededAll =
     queue.length > 0 &&
@@ -677,19 +733,26 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
       badge: devices.length || undefined,
       accentBadge: devices.length > 0,
     },
-    {
-      id: "vault",
-      label: t("nav_vault"),
-      badge: db.profiles.length + allCertificates.length || undefined,
-    },
     { id: "github", label: t("nav_github") },
   ];
 
+  const toastView = toast && (
+    <div
+      className={`fixed top-14 right-5 z-50 px-4 py-2.5 rounded-xl text-xs font-semibold shadow-2xl backdrop-blur-md transition-all ${
+        toast.type === "error"
+          ? "bg-rose-950/95 text-rose-200"
+          : "bg-emerald-950/95 text-emerald-200"
+      }`}
+    >
+      {toast.msg}
+    </div>
+  );
+
   return (
     <div className="h-screen w-screen flex flex-col bg-[#0b0d12] text-[#f4f6fb] overflow-hidden select-none">
-      <div data-tauri-drag-region={isDesktop || undefined} className="flex shrink-0 items-center gap-2 px-3.5 py-2">
+      <div data-tauri-drag-region={isDesktop || undefined} className="grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 px-3.5 py-2">
         <div data-tauri-drag-region={isDesktop || undefined} aria-hidden="true"
-          className={`window-drag-space flex-1 self-stretch ${hasMacWindowButtons ? "min-w-20" : "min-w-4"}`} />
+          className={`window-drag-space self-stretch ${hasMacWindowButtons ? "min-w-20" : "min-w-4"}`} />
         {/* Center Pill Navigation */}
         <nav className="flex items-center gap-0.5 p-1 rounded-xl bg-[#11141c]">
           {navItems.map((item) => {
@@ -723,6 +786,7 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
           })}
         </nav>
 
+        <div className="flex items-center gap-2 self-stretch">
         <div data-tauri-drag-region={isDesktop || undefined} aria-hidden="true" className="window-drag-space min-w-4 flex-1 self-stretch" />
 
         {/* Update, language and settings */}
@@ -745,6 +809,26 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
                 <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
               )}
               v{updater.update.version}
+            </button>
+          )}
+          {platformInfo && (
+            <button
+              type="button"
+              aria-haspopup="dialog"
+              onClick={() => setAppleDialogOpen(true)}
+              title={t("asc_title")}
+              className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-indigo-400 ${
+                db.credentialMigrationPending
+                  ? "bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                  : db.ascConfig
+                  ? "bg-[#11141c] text-slate-300 hover:bg-[#181c27] hover:text-white"
+                  : "bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30"
+              }`}
+            >
+              {db.ascConfig && !db.credentialMigrationPending
+                ? <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                : <Cloud className="h-3.5 w-3.5" aria-hidden="true" />}
+              {t(db.ascConfig ? "apple_connected" : "apple_connect")}
             </button>
           )}
           <div className="inline-flex items-center p-0.5 rounded-lg bg-[#11141c]">
@@ -785,6 +869,7 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
         {isDesktop && !hasMacWindowButtons && (
           <WindowControls windowsStyle={desktopOs === "windows"} roundedFrame={desktopOs === "linux"} onError={(error) => notify(error, "error")} />
         )}
+        </div>
       </div>
 
       {/* ==================== MAIN WORKSPACE ==================== */}
@@ -818,7 +903,6 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
               onRun: () => handleRunBatch(selectedItem ?? undefined),
               onRetry: (udids, replace, verifyFirst) => selectedItem
                 ? handleRetryInstallation(selectedItem, udids, replace, verifyFirst) : Promise.resolve(),
-              onPrepare: (request) => selectedItem ? handlePrepareAppleSigning(selectedItem, request) : Promise.resolve(),
               onError: (message) => notify(message, "error"),
             }}
             onSavePreset={handleSavePreset}
@@ -828,22 +912,9 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
         {activeTab === "github" && (
           <GithubBuilderPage
             githubToken={db.githubToken}
-            onAddBuiltIpaToQueue={async (p) => {
-              await handleAddIpas([p]);
-              setActiveTab("signer");
-            }}
-            onNotify={notify}
-          />
-        )}
-
-        {activeTab === "vault" && (
-          <VaultPage
-            certificates={allCertificates}
-            profiles={db.profiles}
-            ascConfig={db.ascConfig}
-            credentialMigrationPending={db.credentialMigrationPending}
-            connectedDevices={devices}
-            onRefreshVault={refreshVault}
+            queueIpas={queue.map((item) => item.ipa)}
+            buildsDir={platformInfo?.buildsDir ?? ""}
+            onAddBuiltIpaToQueue={handleAddBuiltIpa}
             onNotify={notify}
           />
         )}
@@ -882,18 +953,7 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
           </div>
         )}
 
-        {/* Toast Notification (Borderless) */}
-        {toast && (
-          <div
-            className={`fixed top-14 right-5 z-50 px-4 py-2.5 rounded-xl text-xs font-semibold shadow-2xl backdrop-blur-md transition-all ${
-              toast.type === "error"
-                ? "bg-rose-950/95 text-rose-200"
-                : "bg-emerald-950/95 text-emerald-200"
-            }`}
-          >
-            {toast.msg}
-          </div>
-        )}
+        {!appleDialogOpen && toastView}
       </main>
 
       {/* ==================== UNIFIED FLOATING BOTTOM ACTION DOCK ==================== */}
@@ -963,6 +1023,21 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
           </button>}
         </div>
       </footer>
+
+      {appleDialogOpen && (
+        <AppleAccountDialog
+          certificates={allCertificates}
+          profiles={db.profiles}
+          ascConfig={db.ascConfig}
+          credentialMigrationPending={db.credentialMigrationPending}
+          connectedDevices={devices}
+          onRefreshVault={refreshVault}
+          onNotify={notify}
+          onClose={() => setAppleDialogOpen(false)}
+        >
+          {toastView}
+        </AppleAccountDialog>
+      )}
 
       {updateDialogOpen && updater.update && (
         <AppUpdateDialog

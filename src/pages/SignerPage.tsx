@@ -56,6 +56,13 @@ interface SignerPageProps {
   onSavePreset: (name: string, matchBundleId: string, options: SigningOptions) => Promise<void>;
 }
 
+const rowLabel = "text-[11px] font-medium text-slate-400";
+const compactField = "w-full px-2.5 py-1.5 rounded-lg bg-[#202534] text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/45";
+const segment = (active: boolean) =>
+  `py-1 px-2 rounded-md text-xs transition-colors cursor-pointer truncate ${
+    active ? "bg-indigo-500/28 text-white font-semibold" : "text-slate-400 hover:text-slate-200 font-medium"
+  }`;
+
 export const SignerPage: React.FC<SignerPageProps> = ({
   queue,
   selectedJobId,
@@ -436,7 +443,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
       </aside>
 
       {/* RIGHT WORKSPACE: SMART BORDERLESS INSPECTOR */}
-      <section className="rounded-[18px] bg-[#11141c] p-5 overflow-y-auto min-w-0">
+      <section className="rounded-[18px] bg-[#11141c] p-4 overflow-y-auto min-w-0">
         {!selectedItem ? (
           <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto">
             <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-indigo-500/20 to-sky-500/20 flex items-center justify-center mb-4 shadow-xl shadow-indigo-500/10">
@@ -453,7 +460,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
             </button>
           </div>
         ) : (
-          <div className="max-w-5xl mx-auto space-y-4">
+          <div className="max-w-5xl mx-auto space-y-3">
             <div className="flex items-center justify-between gap-3">
               <h3 className="text-xs font-semibold text-slate-100"><span className="mr-2 text-indigo-300">1.</span>{" "}{t("guide_ipa")}</h3>
               <button type="button" onClick={() => setAdvanced((open) => !open)} aria-expanded={advanced}
@@ -473,14 +480,14 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                     <img
                       src={selectedItem.ipa.iconBase64}
                       alt={selectedItem.ipa.displayName}
-                      className="w-12 h-12 rounded-[13px] object-cover shadow-lg shadow-black/35"
+                      className="w-10 h-10 rounded-[11px] object-cover shadow-lg shadow-black/35"
                     />
                   ) : (
-                    <div className="w-12 h-12 rounded-[13px] bg-gradient-to-br from-indigo-500/35 to-cyan-500/25 flex items-center justify-center">
-                      <Package className="w-6 h-6 text-indigo-200" />
+                    <div className="w-10 h-10 rounded-[11px] bg-gradient-to-br from-indigo-500/35 to-cyan-500/25 flex items-center justify-center">
+                      <Package className="w-5 h-5 text-indigo-200" />
                     </div>
                   )}
-                  <div className="absolute inset-0 rounded-[13px] bg-black/60 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                  <div className="absolute inset-0 rounded-[11px] bg-black/60 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                     <ImageIcon className="w-4 h-4 text-white" />
                   </div>
                 </button>
@@ -601,7 +608,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
 
             {/* Borderless Segmented Sub-tabs */}
             {advanced && <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#0b0d12]">
+              <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[#0b0d12]">
                 {[
                   { id: "signing", label: t("tab_signing") },
                   {
@@ -618,7 +625,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                     <button
                       key={tab.id}
                       onClick={() => setInspectorTab(tab.id as typeof inspectorTab)}
-                      className={`px-3.5 py-1.5 rounded-lg text-xs transition-all cursor-pointer ${
+                      className={`px-3 py-1 rounded-md text-xs transition-all cursor-pointer ${
                         active
                           ? "bg-[#202534] text-white font-semibold shadow-sm"
                           : "text-slate-400 hover:text-slate-200 font-medium"
@@ -631,296 +638,140 @@ export const SignerPage: React.FC<SignerPageProps> = ({
               </div>
             </div>}
 
-            {/* TAB 1: SIGNING & IDENTITY — Fits above the fold with zero scroll! */}
+            {/* TAB 1: SIGNING & IDENTITY */}
             {advanced && inspectorTab === "signing" && (
-              <div className="space-y-3.5">
-                {/* Compact 4-Segment Signing Mode */}
-                <div className="p-3.5 rounded-[14px] bg-[#181c27] space-y-2.5">
-                  <div className="flex items-center justify-between gap-3 flex-wrap">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                      {t("signing_mode")}
-                    </span>
-                    <span className="text-[11.5px] text-slate-300 flex items-center gap-2">
-                      <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 shrink-0" />
-                      {currentModeObj?.desc}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-[#0b0d12]">
-                    {signingModes.map((m) => {
-                      const active = selectedItem.options.signingMode === m.id;
-                      return (
-                        <button
-                          key={m.id}
-                          onClick={() =>
-                            onUpdateOptions(selectedItem.jobId, { signingMode: m.id })
-                          }
-                          className={`py-2 px-2 rounded-lg text-xs transition-all cursor-pointer truncate ${
-                            active
-                              ? "bg-indigo-500/28 text-white font-semibold"
-                              : "text-slate-400 hover:text-slate-200 font-medium"
-                          }`}
-                        >
-                          {m.label}
-                        </button>
-                      );
-                    })}
-                  </div>
+              <div className="rounded-[14px] bg-[#181c27] p-3 grid grid-cols-[104px_minmax(0,1fr)] items-center gap-x-3 gap-y-2">
+                <span className={rowLabel}>{t("signing_mode")}</span>
+                <div className="grid grid-cols-4 gap-1 p-0.5 rounded-lg bg-[#0b0d12]">
+                  {signingModes.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      title={m.desc}
+                      aria-pressed={selectedItem.options.signingMode === m.id}
+                      onClick={() => onUpdateOptions(selectedItem.jobId, { signingMode: m.id })}
+                      className={segment(selectedItem.options.signingMode === m.id)}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
                 </div>
+                <p className="col-start-2 -mt-1 text-[11px] text-slate-400">{currentModeObj?.desc}</p>
 
-                {/* Certificate & Profile + Health Strip */}
                 {(selectedItem.options.signingMode === "certificate_sign" ||
                   selectedItem.options.signingMode === "export_ipa") && (
-                  <div className="p-3.5 rounded-[14px] bg-[#181c27] space-y-3">
-                    <div className="grid grid-cols-2 gap-3.5">
-                      <div>
-                        <label className="block text-[11px] font-medium text-slate-400 mb-1.5">
-                          {t("label_cert")}
-                        </label>
-                        <TonalSelect
-                          value={selectedItem.options.certId ?? ""}
-                          onChange={(val) =>
-                            onUpdateOptions(selectedItem.jobId, { certId: val || null })
-                          }
-                          placeholder={t("select_cert")}
-                          disabled={isRunning}
-                          options={certificates.map((c) => ({
-                            value: c.id,
-                            label: c.commonName,
-                            sublabel: `${c.source === "keychain" ? "macOS Keychain" : c.source === "apple_api" ? "Apple API" : ".p12 Vault"}${
-                              c.teamId ? ` · ${c.teamId}` : ""
-                            }`,
-                            badge: c.certType,
-                            badgeTone: c.certType === "Distribution" ? "emerald" : "amber",
-                          }))}
-                        />
-                      </div>
-
-                      <div>
-                        <label className="block text-[11px] font-medium text-slate-400 mb-1.5">
-                          {t("label_profile")}
-                        </label>
-                        <TonalSelect
-                          value={selectedItem.options.profileId ?? ""}
-                          onChange={(val) =>
-                            onUpdateOptions(selectedItem.jobId, { profileId: val || null })
-                          }
-                          placeholder={t("select_profile")}
-                          disabled={isRunning}
-                          align="right"
-                          options={profiles.map((p) => ({
-                            value: p.id,
-                            label: p.name,
-                            sublabel: `${p.appId}${
-                              p.apsEnvironment ? ` · Push: ${p.apsEnvironment}` : ""
-                            }`,
-                            badge: p.profileType,
-                            badgeTone: p.profileType === "Ad Hoc" ? "indigo" : "amber",
-                          }))}
-                        />
-                      </div>
+                  <>
+                    <span className={rowLabel}>{t("row_signing_files")}</span>
+                    <div className="grid grid-cols-2 gap-2">
+                      <TonalSelect
+                        value={selectedItem.options.certId ?? ""}
+                        onChange={(val) => onUpdateOptions(selectedItem.jobId, { certId: val || null })}
+                        placeholder={t(readiness.hasAppleConfig ? "select_auto" : "select_cert")}
+                        disabled={isRunning}
+                        compact
+                        options={certificates.map((c) => ({
+                          value: c.id,
+                          label: c.commonName,
+                          sublabel: `${c.source === "keychain" ? "macOS Keychain" : c.source === "apple_api" ? "Apple API" : ".p12 Vault"}${
+                            c.teamId ? ` · ${c.teamId}` : ""
+                          }`,
+                          badge: c.certType,
+                          badgeTone: c.certType === "Distribution" ? "emerald" : "amber",
+                        }))}
+                      />
+                      <TonalSelect
+                        value={selectedItem.options.profileId ?? ""}
+                        onChange={(val) => onUpdateOptions(selectedItem.jobId, { profileId: val || null })}
+                        placeholder={t(readiness.hasAppleConfig ? "select_auto" : "select_profile")}
+                        disabled={isRunning}
+                        align="right"
+                        compact
+                        options={profiles.map((p) => ({
+                          value: p.id,
+                          label: p.name,
+                          sublabel: `${p.appId}${p.apsEnvironment ? ` · Push: ${p.apsEnvironment}` : ""}`,
+                          badge: p.profileType,
+                          badgeTone: p.profileType === "Ad Hoc" ? "indigo" : "amber",
+                        }))}
+                      />
                     </div>
-
                     {selectedProfile && (
-                      <div className="px-3 py-2 rounded-xl bg-[#0b0d12]/60 flex items-center flex-wrap gap-2 text-[11px]">
-                        <span className="px-2.5 py-0.5 rounded-full bg-indigo-500/18 text-indigo-300 font-semibold">
-                          {selectedProfile.profileType}
-                        </span>
-                        <span
-                          className={`px-2.5 py-0.5 rounded-full font-semibold ${
-                            selectedProfile.apsEnvironment === "production"
-                              ? "bg-emerald-500/15 text-emerald-300"
-                              : "bg-amber-500/15 text-amber-300"
-                          }`}
-                        >
-                          {t("badge_push")}: {selectedProfile.apsEnvironment ?? t("none")}
-                        </span>
-                        <span
-                          className={`px-2.5 py-0.5 rounded-full font-semibold ${
-                            selectedProfile.appGroups.length > 0
-                              ? "bg-emerald-500/15 text-emerald-300"
-                              : "bg-white/[0.06] text-slate-400"
-                          }`}
-                        >
-                          {t("badge_groups")}: {selectedProfile.appGroups.length}
-                        </span>
-                        <span
-                          className={`px-2.5 py-0.5 rounded-full font-semibold ${
-                            selectedProfile.communicationNotifications
-                              ? "bg-emerald-500/15 text-emerald-300"
-                              : "bg-white/[0.06] text-slate-400"
-                          }`}
-                        >
-                          {t("badge_photos")}:{" "}
-                          {selectedProfile.communicationNotifications ? `${t("yes")} ✓` : t("no")}
-                        </span>
-                        <span className="ml-auto px-2.5 py-0.5 rounded-full bg-white/[0.06] text-slate-300 font-medium">
-                          {selectedProfile.provisionedDevices.length} {t("devices_word")} ·{" "}
-                          {selectedProfile.daysLeft} {t("days_left")}
-                        </span>
-                      </div>
+                      <p className="col-start-2 -mt-1 text-[11px] text-slate-400">
+                        {selectedProfile.profileType} · {t("badge_push")}: {selectedProfile.apsEnvironment ?? t("none")} ·{" "}
+                        {t("badge_groups")}: {selectedProfile.appGroups.length} · {t("badge_photos")}:{" "}
+                        {t(selectedProfile.communicationNotifications ? "yes" : "no")} ·{" "}
+                        {selectedProfile.provisionedDevices.length} {t("devices_word")} · {selectedProfile.daysLeft} {t("days_left")}
+                      </p>
                     )}
-                  </div>
+                  </>
                 )}
 
-                {/* App Identity & Bundle ID Strategy */}
-                <div className="p-3.5 rounded-[14px] bg-[#181c27] space-y-3">
-                  <div className="flex items-center justify-between gap-3 flex-wrap">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                      {t("identity_title")}
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3">
+                <span className={rowLabel}>Bundle ID</span>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-[#0b0d12]">
                     {(
                       [
-                        {
-                          id: "preserve_original",
-                          title: t("strat_push_title"),
-                          desc: t("strat_push_desc"),
-                          tone: "emerald",
-                        },
-                        {
-                          id: "custom",
-                          title: t("strat_dup_title"),
-                          desc: t("strat_dup_desc"),
-                          tone: "amber",
-                        },
-                      ] as {
-                        id: BundleIdMode;
-                        title: string;
-                        desc: string;
-                        tone: "emerald" | "amber";
-                      }[]
-                    ).map((opt) => {
-                      const active = selectedItem.options.bundleIdMode === opt.id;
-                      const activeCls =
-                        opt.tone === "emerald"
-                          ? "bg-emerald-500/14 shadow-md shadow-black/20"
-                          : "bg-amber-500/14 shadow-md shadow-black/20";
-                      const dotCls = active
-                        ? opt.tone === "emerald"
-                          ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]"
-                          : "bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.75)]"
-                        : "bg-slate-600";
-                      const titleCls = active
-                        ? opt.tone === "emerald"
-                          ? "text-emerald-300"
-                          : "text-amber-200"
-                        : "text-white";
-                      return (
-                        <button
-                          key={opt.id}
-                          onClick={() =>
-                            onUpdateOptions(selectedItem.jobId, { bundleIdMode: opt.id })
-                          }
-                          className={`p-3 rounded-xl text-left transition-all cursor-pointer ${
-                            active ? activeCls : "bg-[#202534] hover:bg-[#272d40]"
-                          }`}
-                        >
-                          <div className={`text-xs font-semibold flex items-center gap-2 ${titleCls}`}>
-                            <span className={`w-2 h-2 rounded-full shrink-0 ${dotCls}`} />
-                            {opt.title}
-                          </div>
-                          <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
-                            {opt.desc}
-                          </p>
-                        </button>
-                      );
-                    })}
+                        { id: "preserve_original", title: t("strat_push_title"), desc: t("strat_push_desc") },
+                        { id: "custom", title: t("strat_dup_title"), desc: t("strat_dup_desc") },
+                      ] as { id: BundleIdMode; title: string; desc: string }[]
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        title={opt.desc}
+                        aria-pressed={selectedItem.options.bundleIdMode === opt.id}
+                        onClick={() => onUpdateOptions(selectedItem.jobId, { bundleIdMode: opt.id })}
+                        className={segment(selectedItem.options.bundleIdMode === opt.id)}
+                      >
+                        {opt.title}
+                      </button>
+                    ))}
                   </div>
+                  <input
+                    type="text"
+                    aria-label="Bundle ID"
+                    disabled={selectedItem.options.bundleIdMode !== "custom"}
+                    value={
+                      selectedItem.options.bundleIdMode === "custom"
+                        ? selectedItem.options.customBundleId ?? ""
+                        : selectedItem.ipa.bundleId
+                    }
+                    onChange={(e) => onUpdateOptions(selectedItem.jobId, { customBundleId: e.target.value || null })}
+                    placeholder="com.example.app"
+                    className={`${compactField} font-mono disabled:opacity-55`}
+                  />
+                </div>
 
-                  {/* 4-Column Identity Inputs */}
-                  <div className="grid grid-cols-12 gap-2.5">
-                    <div className="col-span-4">
-                      <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                        {t("field_display_name")}
-                      </label>
+                <span className={rowLabel}>{t("row_app_info")}</span>
+                <div className="grid grid-cols-[2fr_1fr_1fr] gap-2">
+                  {(
+                    [
+                      { key: "customDisplayName", label: t("field_display_name"), original: selectedItem.ipa.displayName },
+                      { key: "customVersion", label: t("field_version"), original: selectedItem.ipa.version },
+                      { key: "customMinIos", label: t("field_min_ios"), original: selectedItem.ipa.minIosVersion },
+                    ] as const
+                  ).map((entry) => (
+                    <label key={entry.key} className="flex items-center gap-2 rounded-lg bg-[#202534] pl-2.5 text-[11px] text-slate-400 focus-within:ring-2 focus-within:ring-indigo-500/45">
+                      <span className="shrink-0">{entry.label}</span>
                       <input
                         type="text"
-                        value={selectedItem.options.customDisplayName ?? ""}
-                        onChange={(e) =>
-                          onUpdateOptions(selectedItem.jobId, {
-                            customDisplayName: e.target.value || null,
-                          })
-                        }
-                        placeholder={selectedItem.ipa.displayName}
-                        className="w-full px-3 py-2 rounded-xl bg-[#202534] hover:bg-[#272d40] text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
+                        value={selectedItem.options[entry.key] ?? ""}
+                        onChange={(e) => onUpdateOptions(selectedItem.jobId, { [entry.key]: e.target.value || null })}
+                        placeholder={entry.original}
+                        className="min-w-0 flex-1 bg-transparent py-1.5 pr-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none"
                       />
-                    </div>
-
-                    <div className="col-span-4">
-                      <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                        {selectedItem.options.bundleIdMode === "custom"
-                          ? t("field_bid_custom")
-                          : t("field_bid_locked")}
-                      </label>
-                      <input
-                        type="text"
-                        disabled={selectedItem.options.bundleIdMode !== "custom"}
-                        value={
-                          selectedItem.options.bundleIdMode === "custom"
-                            ? selectedItem.options.customBundleId ?? ""
-                            : selectedItem.ipa.bundleId
-                        }
-                        onChange={(e) =>
-                          onUpdateOptions(selectedItem.jobId, {
-                            customBundleId: e.target.value || null,
-                          })
-                        }
-                        placeholder="com.example.app"
-                        className="w-full px-3 py-2 rounded-xl bg-[#202534] text-xs text-white font-mono disabled:opacity-55 focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
-                      />
-                    </div>
-
-                    <div className="col-span-2">
-                      <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                        {t("field_version")}
-                      </label>
-                      <input
-                        type="text"
-                        value={selectedItem.options.customVersion ?? ""}
-                        onChange={(e) =>
-                          onUpdateOptions(selectedItem.jobId, {
-                            customVersion: e.target.value || null,
-                          })
-                        }
-                        placeholder={selectedItem.ipa.version}
-                        className="w-full px-3 py-2 rounded-xl bg-[#202534] hover:bg-[#272d40] text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
-                      />
-                    </div>
-
-                    <div className="col-span-2">
-                      <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                        {t("field_min_ios")}
-                      </label>
-                      <input
-                        type="text"
-                        value={selectedItem.options.customMinIos ?? ""}
-                        onChange={(e) =>
-                          onUpdateOptions(selectedItem.jobId, {
-                            customMinIos: e.target.value || null,
-                          })
-                        }
-                        placeholder={selectedItem.ipa.minIosVersion}
-                        className="w-full px-3 py-2 rounded-xl bg-[#202534] hover:bg-[#272d40] text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
-                      />
-                    </div>
-                  </div>
+                    </label>
+                  ))}
                 </div>
               </div>
             )}
 
             {/* TAB 2: TWEAKS & INJECTION */}
             {advanced && inspectorTab === "tweaks" && (
-              <div className="space-y-3.5">
-                <div className="p-4 rounded-[14px] bg-[#181c27] space-y-3">
+              <div className="space-y-2">
+                <div className="p-3 rounded-[14px] bg-[#181c27] space-y-2">
                   <div className="flex items-center justify-between gap-3">
-                    <div>
-                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                        {t("tweaks_title")}
-                      </h3>
-                      <p className="text-[11px] text-slate-400 mt-0.5">{t("tweaks_desc")}</p>
-                    </div>
+                    <h3 className="text-xs font-semibold text-slate-200" title={t("tweaks_desc")}>{t("tweaks_title")}</h3>
                     <button
                       onClick={handleAddTweaks}
                       className="px-3 py-1.5 rounded-lg bg-sky-500/18 hover:bg-sky-500/28 text-sky-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
@@ -931,7 +782,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                   </div>
 
                   {selectedItem.options.tweaks.length === 0 ? (
-                    <div className="p-5 rounded-xl bg-[#11141c] text-center text-xs text-slate-400">
+                    <div className="text-[11px] text-slate-400">
                       {t("no_tweaks")}{" "}
                       <span className="text-white font-semibold">
                         {selectedItem.ipa.dylibs.length}
@@ -942,9 +793,9 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                       <table className="w-full text-left border-collapse">
                         <thead>
                           <tr className="text-[10.5px] uppercase tracking-wider text-slate-400 bg-white/[0.02]">
-                            <th className="py-2.5 px-3 font-semibold">{t("type")}</th>
-                            <th className="py-2.5 px-3 font-semibold">{t("name")}</th>
-                            <th className="py-2.5 px-3 font-semibold text-right">{t("actions")}</th>
+                            <th className="py-1 px-3 font-semibold">{t("type")}</th>
+                            <th className="py-1 px-3 font-semibold">{t("name")}</th>
+                            <th className="py-1 px-3 font-semibold text-right">{t("actions")}</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -953,12 +804,12 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                               key={`${tw.path}-${idx}`}
                               className="odd:bg-white/[0.015] hover:bg-white/[0.04] transition-colors"
                             >
-                              <td className="py-2.5 px-3 w-20">
+                              <td className="py-1 px-3 w-20">
                                 <span className="px-2 py-0.5 rounded-md bg-sky-500/15 text-sky-300 text-[10px] font-mono font-bold uppercase">
                                   .{tw.kind}
                                 </span>
                               </td>
-                              <td className="py-2.5 px-3">
+                              <td className="py-1 px-3">
                                 <div className="text-xs font-medium text-white truncate">
                                   {tw.name}
                                 </div>
@@ -966,7 +817,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                                   {tw.path}
                                 </div>
                               </td>
-                              <td className="py-2.5 px-3 text-right">
+                              <td className="py-1 px-3 text-right">
                                 <button
                                   onClick={() =>
                                     onUpdateOptions(selectedItem.jobId, {
@@ -989,18 +840,15 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                 </div>
 
                 {/* Hooking Framework Selector */}
-                <div className="p-4 rounded-[14px] bg-[#181c27] space-y-3">
+                <div className="p-3 rounded-[14px] bg-[#181c27] space-y-2">
                   <div className="flex items-center justify-between gap-3 flex-wrap">
-                    <div>
-                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
-                        <Cpu className="w-3.5 h-3.5 text-indigo-400" />
-                        {t("hook_title")}
-                      </h3>
-                      <p className="text-[11px] text-slate-400 mt-0.5">{t("hook_desc")}</p>
-                    </div>
+                    <h3 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5" title={t("hook_desc")}>
+                      <Cpu className="w-3.5 h-3.5 text-indigo-400" />
+                      {t("hook_title")}
+                    </h3>
                     <div className="flex items-center gap-2 flex-wrap">
                       {currentHookObj && (
-                        <span className="text-[11px] text-indigo-300 bg-indigo-500/14 px-2.5 py-1 rounded-full font-medium">
+                        <span className="text-[11px] text-slate-400">
                           {currentHookObj.hint}
                         </span>
                       )}
@@ -1026,7 +874,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                     </div>
                   )}
 
-                  <div className="grid grid-cols-5 gap-1 p-1 rounded-xl bg-[#0b0d12]">
+                  <div className="grid grid-cols-5 gap-1 p-0.5 rounded-lg bg-[#0b0d12]">
                     {hookFrameworks.map((fw) => {
                       const active = selectedItem.options.hookFramework === fw.id;
                       return (
@@ -1035,11 +883,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                           onClick={() =>
                             onUpdateOptions(selectedItem.jobId, { hookFramework: fw.id })
                           }
-                          className={`py-2 px-2 rounded-lg text-xs transition-all cursor-pointer ${
-                            active
-                              ? "bg-indigo-500/28 text-white font-semibold"
-                              : "text-slate-400 hover:text-slate-200 font-medium"
-                          }`}
+                          className={segment(active)}
                         >
                           {fw.label}
                         </button>
@@ -1055,12 +899,12 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                         sideloadSpoofer: !selectedItem.options.sideloadSpoofer,
                       })
                     }
-                    className="w-full flex items-center justify-between gap-4 p-3 rounded-xl bg-[#202534] hover:bg-[#272d40] text-left transition-colors cursor-pointer"
+                    className="w-full flex items-center justify-between gap-4 px-2.5 py-1.5 rounded-lg bg-[#202534] hover:bg-[#272d40] text-left transition-colors cursor-pointer"
                   >
-                    <div>
-                      <div className="text-xs font-semibold text-white">{t("spoofer_title")}</div>
-                      <p className="text-[11px] text-slate-400 mt-0.5">{t("spoofer_desc")}</p>
-                    </div>
+                    <span className="min-w-0 truncate text-[11px] text-slate-400" title={t("spoofer_desc")}>
+                      <span className="mr-2 text-xs font-medium text-slate-100">{t("spoofer_title")}</span>
+                      {t("spoofer_desc")}
+                    </span>
                     <TonalSwitch checked={selectedItem.options.sideloadSpoofer} />
                   </button>
                 </div>
@@ -1069,12 +913,12 @@ export const SignerPage: React.FC<SignerPageProps> = ({
 
             {/* TAB 3: PATCHER & PLUGINS */}
             {advanced && inspectorTab === "patcher" && (
-              <div className="space-y-3.5">
-                <div className="p-4 rounded-[14px] bg-[#181c27] space-y-3">
-                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+              <div className="space-y-2">
+                <div className="p-3 rounded-[14px] bg-[#181c27] space-y-2">
+                  <h3 className="text-xs font-semibold text-slate-200">
                     {t("patcher_title")}
                   </h3>
-                  <div className="grid grid-cols-2 gap-2.5">
+                  <div className="grid grid-cols-2 gap-1.5">
                     {[
                       { key: "fixKeychainGroups", label: t("p_keychain"), desc: t("p_keychain_d") },
                       { key: "enableFileSharing", label: t("p_files"), desc: t("p_files_d") },
@@ -1095,19 +939,15 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                         <button
                           key={item.key}
                           type="button"
+                          title={item.desc}
                           onClick={() =>
                             onUpdateOptions(selectedItem.jobId, {
                               [item.key]: !on,
                             } as Partial<SigningOptions>)
                           }
-                          className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#202534] hover:bg-[#272d40] text-left transition-colors cursor-pointer"
+                          className="flex items-center justify-between gap-3 px-2.5 py-1.5 rounded-lg bg-[#202534] hover:bg-[#272d40] text-left transition-colors cursor-pointer"
                         >
-                          <div className="min-w-0">
-                            <div className="text-xs font-semibold text-white">{item.label}</div>
-                            <div className="text-[10.5px] text-slate-400 mt-0.5 leading-snug">
-                              {item.desc}
-                            </div>
-                          </div>
+                          <span className="min-w-0 truncate text-xs font-medium text-slate-100">{item.label}</span>
                           <TonalSwitch checked={on} />
                         </button>
                       );
@@ -1116,15 +956,12 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                 </div>
 
                 {/* PlugIns Borderless Table */}
-                <div className="p-4 rounded-[14px] bg-[#181c27] space-y-3">
+                <div className="p-3 rounded-[14px] bg-[#181c27] space-y-2">
                   <div className="flex items-center justify-between gap-3 flex-wrap">
-                    <div>
-                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
-                        <Layers className="w-3.5 h-3.5 text-sky-400" />
-                        {t("plugins_title")} ({selectedItem.ipa.plugins.length})
-                      </h3>
-                      <p className="text-[11px] text-slate-400 mt-0.5">{t("plugins_desc")}</p>
-                    </div>
+                    <h3 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5" title={t("plugins_desc")}>
+                      <Layers className="w-3.5 h-3.5 text-sky-400" />
+                      {t("plugins_title")} ({selectedItem.ipa.plugins.length})
+                    </h3>
                     <button
                       type="button"
                       onClick={() =>
@@ -1132,7 +969,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                           keepAllPlugins: !selectedItem.options.keepAllPlugins,
                         })
                       }
-                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                      className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
                         selectedItem.options.keepAllPlugins
                           ? "bg-sky-500/20 text-sky-300"
                           : "bg-[#202534] text-slate-300 hover:bg-[#272d40]"
@@ -1149,10 +986,10 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                       <table className="w-full text-left border-collapse">
                         <thead>
                           <tr className="text-[10.5px] uppercase tracking-wider text-slate-400 bg-white/[0.02]">
-                            <th className="py-2 px-3 w-10"></th>
-                            <th className="py-2 px-3 font-semibold">{t("name")}</th>
-                            <th className="py-2 px-3 font-semibold">Extension Point</th>
-                            <th className="py-2 px-3 font-semibold text-right">{t("type")}</th>
+                            <th className="py-1 px-3 w-10"></th>
+                            <th className="py-1 px-3 font-semibold">{t("name")}</th>
+                            <th className="py-1 px-3 font-semibold">Extension Point</th>
+                            <th className="py-1 px-3 font-semibold text-right">{t("type")}</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -1170,7 +1007,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                                     : "odd:bg-white/[0.015] hover:bg-white/[0.04] opacity-60"
                                 }`}
                               >
-                                <td className="py-2.5 px-3">
+                                <td className="py-1 px-3">
                                   <TonalCheckbox
                                     checked={kept}
                                     onChange={() => togglePlugin(pl.name)}
@@ -1178,13 +1015,13 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                                     stopPropagation
                                   />
                                 </td>
-                                <td className="py-2.5 px-3 text-xs font-medium text-white">
+                                <td className="py-1 px-3 text-xs font-medium text-white">
                                   {pl.name}
                                 </td>
-                                <td className="py-2.5 px-3 text-[11px] font-mono text-slate-400 truncate max-w-[260px]">
+                                <td className="py-1 px-3 text-[11px] font-mono text-slate-400 truncate max-w-[260px]">
                                   {pl.extensionPoint || pl.bundleId}
                                 </td>
-                                <td className="py-2.5 px-3 text-right">
+                                <td className="py-1 px-3 text-right">
                                   <span
                                     className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${
                                       pl.isNotification
@@ -1207,9 +1044,9 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                 </div>
 
                 {/* Output Directory & Upload Chunk */}
-                <div className="p-4 rounded-[14px] bg-[#181c27] grid grid-cols-2 gap-4">
+                <div className="p-3 rounded-[14px] bg-[#181c27] grid grid-cols-2 gap-4">
                   <div>
-                    <label className="block text-[11px] font-medium text-slate-300 mb-1.5">
+                    <label className="block text-[11px] font-medium text-slate-300 mb-1">
                       {t("output_folder")}
                     </label>
                     <div className="flex gap-2">
@@ -1217,11 +1054,11 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                         type="text"
                         readOnly
                         value={selectedItem.options.outputDir ?? t("output_default")}
-                        className="flex-1 px-3 py-2 rounded-xl bg-[#202534] text-xs text-slate-300 truncate focus:outline-none"
+                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#202534] text-xs text-slate-300 truncate focus:outline-none"
                       />
                       <button
                         onClick={handlePickOutputDir}
-                        className="px-3 py-2 rounded-xl bg-[#202534] hover:bg-[#272d40] text-xs text-slate-200 font-medium flex items-center gap-1.5 cursor-pointer"
+                        className="px-2.5 py-1.5 rounded-lg bg-[#202534] hover:bg-[#272d40] text-xs text-slate-200 font-medium flex items-center gap-1.5 cursor-pointer"
                       >
                         <FolderOpen className="w-3.5 h-3.5" />
                         {t("browse")}
@@ -1230,7 +1067,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-medium text-slate-300 mb-2">
+                    <label className="block text-[11px] font-medium text-slate-300 mb-1">
                       {t("chunk_size")}:{" "}
                       <span className="text-indigo-300 font-mono font-semibold">
                         {selectedItem.options.uploadChunkMb} MB

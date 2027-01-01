@@ -105,20 +105,17 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
 
   return (
     <div className="h-full overflow-y-auto px-3.5 pb-3">
-      <div className="rounded-[18px] bg-[#11141c] p-5 min-h-full">
-        <div className="max-w-6xl mx-auto space-y-5">
+      <div className="rounded-[18px] bg-[#11141c] p-3.5 min-h-full">
+        <div className="max-w-6xl mx-auto space-y-2.5">
           {/* Header */}
           <div className="flex items-center justify-between gap-4 flex-wrap">
-            <div>
-              <h1 className="text-base font-bold text-white flex items-center gap-2">
-                <Smartphone className="w-4.5 h-4.5 text-sky-400" />
-                {t("dev_title")} ({devices.length})
-              </h1>
-              <p className="text-xs text-slate-400 mt-0.5">{t("dev_desc")}</p>
-            </div>
+            <h1 className="text-sm font-bold text-white flex items-center gap-2" title={t("dev_desc")}>
+              <Smartphone className="w-4 h-4 text-sky-400" />
+              {t("dev_title")} ({devices.length})
+            </h1>
             <button
               onClick={onRefreshDevices}
-              className="px-3.5 py-2 rounded-xl bg-[#181c27] hover:bg-[#272d40] text-xs font-semibold text-slate-200 flex items-center gap-1.5 transition-colors cursor-pointer"
+              className="px-3 py-1.5 rounded-lg bg-[#181c27] hover:bg-[#272d40] text-xs font-semibold text-slate-200 flex items-center gap-1.5 transition-colors cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               {t("dev_refresh")}
@@ -127,22 +124,22 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
 
           {/* BORDERLESS DEVICES TABLE */}
           {devices.length === 0 ? (
-            <div className="p-10 rounded-2xl bg-[#181c27] text-center text-xs text-slate-400">
+            <div className="p-5 rounded-xl bg-[#181c27] text-center text-xs text-slate-400">
               {t("dev_empty")}
             </div>
           ) : (
-            <div className="rounded-2xl bg-[#181c27] overflow-hidden">
+            <div className="rounded-xl bg-[#181c27] overflow-hidden">
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400 bg-white/[0.025]">
-                      <th className="py-3 pl-4 pr-2 w-10"></th>
-                      <th className="py-3 px-3">{t("col_device")}</th>
-                      <th className="py-3 px-3">{t("col_ios")}</th>
-                      <th className="py-3 px-3">{t("col_conn")}</th>
-                      <th className="py-3 px-3">{t("col_udid")}</th>
-                      <th className="py-3 px-3">{t("col_profile_status")}</th>
-                      <th className="py-3 pl-3 pr-4 text-right">{t("actions")}</th>
+                      <th className="py-1.5 pl-4 pr-2 w-10"></th>
+                      <th className="py-1.5 px-3">{t("col_device")}</th>
+                      <th className="py-1.5 px-3">{t("col_ios")}</th>
+                      <th className="py-1.5 px-3">{t("col_conn")}</th>
+                      <th className="py-1.5 px-3">{t("col_udid")}</th>
+                      {activeProfile && <th className="py-1.5 px-3">{t("col_profile_status")}</th>}
+                      <th className="py-1.5 pl-3 pr-4 text-right">{t("actions")}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -167,7 +164,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                           }`}
                         >
                           <td
-                            className="py-3 pl-4 pr-2"
+                            className="py-1.5 pl-4 pr-2"
                             onClick={(e) => e.stopPropagation()}
                           >
                             <TonalCheckbox
@@ -176,18 +173,16 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                               tone="sky"
                             />
                           </td>
-                          <td className="py-3 px-3">
-                            <div className="text-xs font-bold text-white">{dev.name}</div>
-                            <div className="text-[10.5px] text-slate-400 mt-0.5">
-                              {dev.model || "Apple Device"}
-                            </div>
+                          <td className="py-1.5 px-3">
+                            <span className="text-xs font-bold text-white">{dev.name}</span>{" "}
+                            <span className="text-[10.5px] text-slate-400">{dev.model || "Apple Device"}</span>
                           </td>
-                          <td className="py-3 px-3">
+                          <td className="py-1.5 px-3">
                             <span className="px-2 py-0.5 rounded-full bg-white/[0.07] text-[11px] font-medium text-slate-200">
                               iOS {dev.iosVersion || "?"}
                             </span>
                           </td>
-                          <td className="py-3 px-3">
+                          <td className="py-1.5 px-3">
                             <span
                               className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
                                 dev.connection.includes("USB")
@@ -203,10 +198,10 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                               {dev.connection}
                             </span>
                           </td>
-                          <td className="py-3 px-3">
+                          <td className="py-1.5 px-3">
                             <span className="text-[11px] font-mono text-slate-300">{dev.udid}</span>
                           </td>
-                          <td className="py-3 px-3">
+                          {activeProfile && <td className="py-1.5 px-3">
                             {inProfile ? (
                               <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 text-[10.5px] font-semibold">
                                 {t("in_profile_ok")} ✓
@@ -216,8 +211,8 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                                 {t("not_in_profile")}
                               </span>
                             )}
-                          </td>
-                          <td className="py-3 pl-3 pr-4 text-right">
+                          </td>}
+                          <td className="py-1.5 pl-3 pr-4 text-right">
                             <button
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -249,7 +244,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
           {selectedDevice && (
             <div className="grid grid-cols-2 gap-4">
               {/* Installed Apps Borderless Table */}
-              <div className="p-4 rounded-2xl bg-[#181c27] flex flex-col h-[380px]">
+              <div className="p-3 rounded-xl bg-[#181c27] flex flex-col h-[340px]">
                 <div className="flex items-center justify-between mb-3">
                   <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300 truncate">
                     {t("installed_apps_title")} — {selectedDevice.name}
@@ -274,7 +269,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                     value={appQuery}
                     onChange={(e) => setAppQuery(e.target.value)}
                     placeholder={t("search_apps_ph")}
-                    className="w-full pl-9 pr-3 py-2 rounded-xl bg-[#202534] text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
+                    className="w-full pl-9 pr-3 py-1.5 rounded-lg bg-[#202534] text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
                   />
                 </div>
 
@@ -344,7 +339,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
               </div>
 
               {/* Live Syslog Capture */}
-              <div className="p-4 rounded-2xl bg-[#181c27] flex flex-col h-[380px]">
+              <div className="p-3 rounded-xl bg-[#181c27] flex flex-col h-[340px]">
                 <div className="flex items-center justify-between mb-3">
                   <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
                     <Terminal className="w-3.5 h-3.5 text-indigo-400" />

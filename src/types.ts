@@ -116,6 +116,14 @@ export interface PreflightIssue {
   detail: string | null;
 }
 
+/** True when the only thing missing is a signing pair that SignStudio can prepare with Apple. */
+export function canSignAutomatically(
+  mode: SigningMode, issues: PreflightIssue[] | null, appleConnected: boolean, deviceCount: number,
+): boolean {
+  return appleConnected && deviceCount > 0 && (mode === "certificate_sign" || mode === "export_ipa")
+    && !!issues?.length && issues.every(({ code }) => code.startsWith("cert_") || code.startsWith("profile_"));
+}
+
 export interface QueueItem {
   jobId: string;
   ipa: IpaInfo;
@@ -228,9 +236,8 @@ export interface PrepareAppleSigningRequest {
   bundleId: string;
   deviceUdids: string[];
   preferredCertId: string | null;
-  registerMissing: boolean;
-  createCertificate: boolean;
-  enablePush: boolean;
+  allowBundleChange: boolean;
+  richNotifications: boolean;
 }
 
 export interface GithubAssetInfo {

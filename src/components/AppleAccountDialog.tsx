@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   CheckCircle2,
@@ -10,11 +10,11 @@ import {
   Plus,
   RefreshCw,
   Shield,
-  ShieldCheck,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
-import { TonalCheckbox, TonalPasswordInput, TonalSelect } from "../components/FormControls";
+import { TonalCheckbox, TonalPasswordInput, TonalSelect } from "./FormControls";
 import { api, pickFiles } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import type {
@@ -26,7 +26,7 @@ import type {
   VaultProfile,
 } from "../types";
 
-interface VaultPageProps {
+interface AppleAccountDialogProps {
   certificates: VaultCertificate[];
   profiles: VaultProfile[];
   ascConfig: AscConfig | null;
@@ -34,9 +34,12 @@ interface VaultPageProps {
   connectedDevices: DeviceInfo[];
   onRefreshVault: () => Promise<void>;
   onNotify: (msg: string, type?: "success" | "error") => void;
+  onClose: () => void;
+  /** Messages: the page behind an open dialog is covered. */
+  children?: React.ReactNode;
 }
 
-export const VaultPage: React.FC<VaultPageProps> = ({
+export const AppleAccountDialog: React.FC<AppleAccountDialogProps> = ({
   certificates,
   profiles,
   ascConfig,
@@ -44,8 +47,17 @@ export const VaultPage: React.FC<VaultPageProps> = ({
   connectedDevices,
   onRefreshVault,
   onNotify,
+  onClose,
+  children,
 }) => {
   const { lang, t } = useI18n();
+  const dialogRef = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    dialog?.showModal();
+    return () => dialog?.close();
+  }, []);
 
   // Import P12 state
   const [p12Path, setP12Path] = useState("");
@@ -68,6 +80,7 @@ export const VaultPage: React.FC<VaultPageProps> = ({
   const [ascDevices, setAscDevices] = useState<AscDevice[]>([]);
   const [ascCerts, setAscCerts] = useState<AscCertificate[]>([]);
   const [loadingAsc, setLoadingAsc] = useState(false);
+  const [editingKey, setEditingKey] = useState(false);
 
   // Push Profile creator form
   const [newAppName, setNewAppName] = useState("ThreadsPulse");
@@ -167,6 +180,7 @@ export const VaultPage: React.FC<VaultPageProps> = ({
       if (configChanged) {
         const saved = await api.saveAscConfig(issuer, key, p8Path);
         setP8Path(saved.privateKeyPath);
+        setEditingKey(false);
       }
       const [devs, certs] = await Promise.all([
         api.ascListDevices(),
@@ -248,18 +262,50 @@ export const VaultPage: React.FC<VaultPageProps> = ({
   };
 
   return (
-    <div className="h-full overflow-y-auto px-3.5 pb-3">
-      <div className="rounded-[18px] bg-[#11141c] p-5 min-h-full">
-        <div className="max-w-6xl mx-auto space-y-5">
-          {/* Header */}
-          <div>
-            <h1 className="text-base font-bold text-white flex items-center gap-2">
-              <ShieldCheck className="w-4.5 h-4.5 text-emerald-400" />
-              {t("vault_title")}
-            </h1>
-            <p className="text-xs text-slate-400 mt-0.5">{t("vault_desc")}</p>
-          </div>
-
+    <dialog
+      ref={dialogRef}
+      aria-labelledby="apple-account-title"
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+      className="m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-4xl overflow-hidden rounded-2xl bg-[#11141c] text-slate-200 shadow-2xl shadow-black/70 ring-1 ring-white/10 backdrop:bg-[#070910]/75 backdrop:backdrop-blur-sm"
+    >
+      <div className="flex max-h-[90dvh] flex-col">
+            <header className="flex shrink-0 items-center justify-between gap-3 px-4 pt-3.5 pb-2.5">
+              <div className="flex min-w-0 items-center gap-2 flex-wrap">
+                <h2 id="apple-account-title" className="text-sm font-bold text-white flex items-center gap-2">
+                  <Cloud className="w-4 h-4 text-indigo-400" />
+                  {t("asc_title")}
+                </h2>
+                {ascConfig && (
+                  <span className="text-emerald-300 text-[11px] font-semibold flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5" /> {t("asc_configured")} · {ascConfig.keyId}
+                  </span>
+                )}
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+              {ascConfig && (
+                <button
+                  type="button"
+                  aria-expanded={editingKey}
+                  onClick={() => setEditingKey((open) => !open)}
+                  className="px-2.5 py-1 rounded-lg bg-[#202534] hover:bg-[#272d40] text-[11px] font-semibold text-slate-200 cursor-pointer"
+                >
+                  {t(editingKey ? "cancel" : "asc_change_key")}
+                </button>
+              )}
+                <button
+                  type="button"
+                  onClick={onClose}
+                  aria-label={t("update_close")}
+                  className="grid size-7 place-items-center rounded-lg text-slate-400 hover:bg-white/[0.08] hover:text-white focus-visible:outline-2 focus-visible:outline-indigo-400 cursor-pointer"
+                >
+                  <X className="size-4" aria-hidden="true" />
+                </button>
+              </div>
+            </header>
+        <div className="min-h-0 space-y-2.5 overflow-y-auto px-4 pb-4">
           {credentialMigrationPending && (
             <div className="rounded-xl bg-amber-500/12 p-3 text-xs text-amber-200 flex items-center justify-between gap-3">
               <span>{t("credential_migration")}</span>
@@ -268,316 +314,23 @@ export const VaultPage: React.FC<VaultPageProps> = ({
               </button>
             </div>
           )}
-          {/* SECTION 1: SIGNING CERTIFICATES TABLE */}
-          <div className="rounded-2xl bg-[#181c27] p-4 space-y-3.5">
-            <div className="flex items-center justify-between gap-3 flex-wrap">
-              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
-                <KeyRound className="w-4 h-4 text-indigo-400" />
-                {t("certs_section")} ({certificates.length})
-              </h2>
+          {/* APPLE DEVELOPER CONNECTION */}
+          <div className="p-3 rounded-xl bg-gradient-to-br from-[#191d30] to-[#161a26] space-y-2.5">
+            <p className="text-[11px] text-slate-400">{t("asc_desc")}</p>
 
-              {/* Inline Compact Borderless .p12 Import Bar */}
-              <div className="flex items-center gap-2 flex-wrap">
-                <button
-                  onClick={handlePickP12}
-                  className="px-3 py-1.5 rounded-lg bg-[#202534] hover:bg-[#272d40] text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer"
-                >
-                  <FileKey2 className="w-3.5 h-3.5 text-indigo-400" />
-                  {p12Path ? p12Path.split(/[\\/]/).pop() : t("choose_p12")}
-                </button>
-                <TonalPasswordInput
-                  value={p12Password}
-                  onChange={setP12Password}
-                  placeholder={t("p12_pass_ph")}
-                  className="w-48"
-                  inputClassName="py-1.5 rounded-lg"
-                />
-                <button
-                  onClick={handleImportP12}
-                  disabled={!p12Path || importingCert}
-                  className="px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                >
-                  {importingCert ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Plus className="w-3.5 h-3.5" />
-                  )}
-                  {t("import_p12")}
-                </button>
-              </div>
-            </div>
-
-            <div className="rounded-xl bg-[#11141c] overflow-hidden">
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400 bg-white/[0.025]">
-                      <th className="py-2.5 pl-4 pr-3">{t("col_cert_name")}</th>
-                      <th className="py-2.5 px-3">{t("type")}</th>
-                      <th className="py-2.5 px-3">{t("source")}</th>
-                      <th className="py-2.5 px-3">{t("col_team")}</th>
-                      <th className="py-2.5 px-3">{t("col_validity")}</th>
-                      <th className="py-2.5 px-3">{t("col_sha1")}</th>
-                      <th className="py-2.5 pl-3 pr-4 text-right w-16">{t("actions")}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {certificates.map((c) => (
-                      <tr
-                        key={c.id}
-                        className="odd:bg-white/[0.015] hover:bg-white/[0.045] transition-colors"
-                      >
-                        <td className="py-2.5 pl-4 pr-3 text-xs font-semibold text-white">
-                          {c.commonName}
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <span
-                            className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
-                              c.certType === "Distribution"
-                                ? "bg-emerald-500/15 text-emerald-300"
-                                : "bg-amber-500/15 text-amber-300"
-                            }`}
-                          >
-                            {c.certType}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <span className="px-2 py-0.5 rounded-full bg-white/[0.06] text-slate-300 text-[10.5px] font-medium">
-                            {c.source === "keychain" ? "macOS Keychain" : c.source === "apple_api" ? "Apple API" : ".p12 Vault"}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-3 text-[11px] font-mono text-indigo-300">
-                          {c.teamId || "—"}
-                        </td>
-                        <td className="py-2.5 px-3 text-xs text-slate-300">
-                          {c.expiresAt && c.daysLeft < 0 ? (
-                            <span className="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 text-[10.5px] font-semibold">
-                              {lang === "vi" ? "Đã hết hạn" : "Expired"}
-                            </span>
-                          ) : c.daysLeft > 0 ? (
-                            `${c.daysLeft} ${t("days_left")}`
-                          ) : (
-                            t("check_validity")
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 text-[11px] font-mono text-slate-400">
-                          {c.sha1.slice(0, 12)}
-                        </td>
-                        <td className="py-2.5 pl-3 pr-4 text-right">
-                          {c.source !== "keychain" &&
-                            (confirmDeleteId === `cert:${c.id}` ? (
-                              <button
-                                onClick={async () => {
-                                  setConfirmDeleteId(null);
-                                  await api.removeCertificate(c.id);
-                                  await onRefreshVault();
-                                }}
-                                className="px-2 py-1 rounded-lg bg-rose-500/25 hover:bg-rose-500/35 text-rose-200 text-[10.5px] font-bold cursor-pointer"
-                              >
-                                {t("delete")}?
-                              </button>
-                            ) : (
-                              <button
-                                onClick={() => {
-                                  setConfirmDeleteId(`cert:${c.id}`);
-                                  setTimeout(
-                                    () =>
-                                      setConfirmDeleteId((cur) =>
-                                        cur === `cert:${c.id}` ? null : cur
-                                      ),
-                                    3000
-                                  );
-                                }}
-                                className="p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
-                                title={t("delete")}
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            ))}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-
-          {/* SECTION 2: PROVISIONING PROFILES TABLE */}
-          <div className="rounded-2xl bg-[#181c27] p-4 space-y-3.5">
-            <div className="flex items-center justify-between gap-3 flex-wrap">
-              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
-                <Shield className="w-4 h-4 text-sky-400" />
-                {t("profiles_section")} ({profiles.length})
-              </h2>
-              <button
-                onClick={handleImportProfile}
-                className="px-3 py-1.5 rounded-lg bg-sky-500/18 hover:bg-sky-500/28 text-sky-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                {t("import_profile")}
-              </button>
-            </div>
-
-            {profiles.length === 0 ? (
-              <div className="p-6 rounded-xl bg-[#11141c] text-center text-xs text-slate-400 space-y-2">
-                <p>{t("no_profiles")}</p>
-                <button
-                  type="button"
-                  onClick={() => openApplePage("https://developer.apple.com/account/resources/profiles/list")}
-                  className="inline-flex items-center gap-1.5 text-sky-300 hover:text-sky-200 font-semibold cursor-pointer"
-                >
-                  {t("open_apple_profiles")} <ExternalLink className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            ) : (
-              <div className="rounded-xl bg-[#11141c] overflow-hidden">
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400 bg-white/[0.025]">
-                        <th className="py-2.5 pl-4 pr-3">{t("col_profile_name")}</th>
-                        <th className="py-2.5 px-3">{t("col_app_id")}</th>
-                        <th className="py-2.5 px-3">{t("type")}</th>
-                        <th className="py-2.5 px-3">{t("col_push")}</th>
-                        <th className="py-2.5 px-3">{t("col_groups")}</th>
-                        <th className="py-2.5 px-3">{t("col_sender_photo")}</th>
-                        <th className="py-2.5 px-3">{t("col_devices_exp")}</th>
-                        <th className="py-2.5 pl-3 pr-4 text-right w-14">{t("actions")}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {profiles.map((p) => (
-                        <tr
-                          key={p.id}
-                          className="odd:bg-white/[0.015] hover:bg-white/[0.045] transition-colors"
-                        >
-                          <td className="py-3 pl-4 pr-3 text-xs font-semibold text-white">
-                            {p.name}
-                          </td>
-                          <td className="py-3 px-3 text-[11px] font-mono text-slate-300">
-                            {p.appId}
-                          </td>
-                          <td className="py-3 px-3">
-                            <span className="px-2 py-0.5 rounded-full bg-indigo-500/18 text-indigo-300 text-[10.5px] font-semibold">
-                              {p.profileType}
-                            </span>
-                          </td>
-                          <td className="py-3 px-3">
-                            <span
-                              className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
-                                p.apsEnvironment === "production"
-                                  ? "bg-emerald-500/15 text-emerald-300"
-                                  : "bg-amber-500/15 text-amber-300"
-                              }`}
-                            >
-                              {p.apsEnvironment ?? t("none")}
-                            </span>
-                          </td>
-                          <td className="py-3 px-3">
-                            <span
-                              title={p.appGroups.join(", ")}
-                              className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
-                                p.appGroups.length > 0
-                                  ? "bg-emerald-500/15 text-emerald-300"
-                                  : "bg-white/[0.06] text-slate-400"
-                              }`}
-                            >
-                              {p.appGroups.length > 0 ? `${p.appGroups.length} ✓` : "0"}
-                            </span>
-                          </td>
-                          <td className="py-3 px-3">
-                            <span
-                              className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
-                                p.communicationNotifications
-                                  ? "bg-emerald-500/15 text-emerald-300"
-                                  : "bg-white/[0.06] text-slate-400"
-                              }`}
-                            >
-                              {p.communicationNotifications ? `${t("yes")} ✓` : t("no")}
-                            </span>
-                          </td>
-                          <td className="py-3 px-3 text-xs text-slate-300 whitespace-nowrap">
-                            {p.expiresAt && p.daysLeft < 0 ? (
-                              <span className="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 text-[10.5px] font-semibold">
-                                {lang === "vi" ? "Đã hết hạn" : "Expired"}
-                              </span>
-                            ) : (
-                              <>
-                                {p.provisionedDevices.length} {t("devices_word")} · {p.daysLeft}{" "}
-                                {t("days_left")}
-                              </>
-                            )}
-                          </td>
-                          <td className="py-3 pl-3 pr-4 text-right">
-                            {confirmDeleteId === `prof:${p.id}` ? (
-                              <button
-                                onClick={async () => {
-                                  setConfirmDeleteId(null);
-                                  await api.removeProfile(p.id);
-                                  await onRefreshVault();
-                                }}
-                                className="px-2 py-1 rounded-lg bg-rose-500/25 hover:bg-rose-500/35 text-rose-200 text-[10.5px] font-bold cursor-pointer"
-                              >
-                                {t("delete")}?
-                              </button>
-                            ) : (
-                              <button
-                                onClick={() => {
-                                  setConfirmDeleteId(`prof:${p.id}`);
-                                  setTimeout(
-                                    () =>
-                                      setConfirmDeleteId((cur) =>
-                                        cur === `prof:${p.id}` ? null : cur
-                                      ),
-                                    3000
-                                  );
-                                }}
-                                className="p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
-                                title={t("delete")}
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* SECTION 3: 1-CLICK APP STORE CONNECT API (.p8) PROFILE CREATOR */}
-          <div className="p-5 rounded-2xl bg-gradient-to-br from-[#191d30] to-[#161a26] space-y-4">
-            <div className="flex items-center justify-between gap-3 flex-wrap">
-              <div>
-                <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                  <Cloud className="w-4 h-4 text-indigo-400" />
-                  {t("asc_title")}
-                </h2>
-                <p className="text-[11.5px] text-slate-400 mt-0.5">{t("asc_desc")}</p>
-              </div>
-              <div className="flex items-center gap-2 flex-wrap">
-                {ascConfig && (
-                  <span className="px-3 py-1 rounded-full bg-emerald-500/15 text-emerald-300 text-[11px] font-semibold flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5" /> {t("asc_configured")}
-                  </span>
-                )}
-                <button
-                  type="button"
-                  onClick={() => openApplePage("https://appstoreconnect.apple.com/access/integrations/api")}
-                  className="px-3 py-2 rounded-xl bg-indigo-500/18 hover:bg-indigo-500/28 text-indigo-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                >
-                  {t("asc_open_apple")} <ExternalLink className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-
-            {!ascConfig && <p className="text-xs leading-relaxed text-slate-300">{t("asc_setup_hint")}</p>}
-
-            <div className="grid grid-cols-3 gap-3">
+            {(!ascConfig || editingKey) && (
+              <>
+                <p className="text-[11px] leading-relaxed text-slate-300">
+                  {t("asc_setup_hint")}{" "}
+                  <button
+                    type="button"
+                    onClick={() => openApplePage("https://appstoreconnect.apple.com/access/integrations/api")}
+                    className="inline-flex items-center gap-1 font-semibold text-indigo-300 hover:text-indigo-200 cursor-pointer"
+                  >
+                    {t("asc_open_apple")} <ExternalLink className="w-3 h-3" />
+                  </button>
+                </p>
+            <div className="grid grid-cols-[1fr_0.6fr_1.4fr] gap-3">
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">{t("asc_issuer")}</label>
                 <input
@@ -586,7 +339,7 @@ export const VaultPage: React.FC<VaultPageProps> = ({
                   onChange={(e) => setIssuerId(e.target.value)}
                   disabled={loadingAsc}
                   placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-                  className="w-full px-3 py-2 rounded-xl bg-[#0b0d12]/70 text-xs text-white font-mono placeholder:text-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b0d12]/70 text-xs text-white font-mono placeholder:text-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
                 />
               </div>
               <div>
@@ -597,7 +350,7 @@ export const VaultPage: React.FC<VaultPageProps> = ({
                   onChange={(e) => setKeyId(e.target.value)}
                   disabled={loadingAsc}
                   placeholder="ABC1234567"
-                  className="w-full px-3 py-2 rounded-xl bg-[#0b0d12]/70 text-xs text-white font-mono placeholder:text-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b0d12]/70 text-xs text-white font-mono placeholder:text-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
                 />
               </div>
               <div>
@@ -606,26 +359,34 @@ export const VaultPage: React.FC<VaultPageProps> = ({
                   <button
                     onClick={handlePickP8}
                     disabled={loadingAsc}
-                    className="flex-1 px-3 py-2 rounded-xl bg-[#0b0d12]/70 hover:bg-[#202534] text-xs text-slate-300 truncate text-left cursor-pointer"
+                    className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#0b0d12]/70 hover:bg-[#202534] text-xs text-slate-300 truncate text-left cursor-pointer"
                   >
                     {p8Path ? p8Path.split(/[\\/]/).pop() : t(ascConfig ? "asc_secure_key" : "asc_select_p8")}
                   </button>
                   <button
                     onClick={handleSaveAndSyncAsc}
                     disabled={loadingAsc}
-                    className="px-3.5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
+                    className="px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
                   >
                     {loadingAsc ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     ) : (
                       <RefreshCw className="w-3.5 h-3.5" />
                     )}
-                    {t("asc_sync")}
+                    {t("guide_connect_apple")}
                   </button>
                 </div>
               </div>
             </div>
 
+              </>
+            )}
+
+            {ascConfig && !editingKey && (
+              <details onToggle={(event) => { if (event.currentTarget.open && ascCerts.length === 0 && !loadingAsc) void handleSaveAndSyncAsc(); }}>
+                <summary className="w-fit cursor-pointer text-[11px] font-semibold text-slate-400 hover:text-white">{t("asc_manual")}</summary>
+                {loadingAsc && <Loader2 className="mt-2 w-4 h-4 animate-spin text-indigo-300" />}
+                {ascCerts.length > 0 && <div className="pt-3 space-y-2.5">
             {/* Unregistered connected devices quick-add */}
             {ascDevices.length > 0 &&
               connectedDevices.some(
@@ -652,9 +413,6 @@ export const VaultPage: React.FC<VaultPageProps> = ({
                 </div>
               )}
 
-            {/* Profile generator fields */}
-            {ascCerts.length > 0 && (
-              <div className="pt-3 space-y-3">
                 <div className="grid grid-cols-4 gap-3">
                   <div>
                     <label className="block text-[11px] text-slate-400 mb-1">
@@ -664,7 +422,7 @@ export const VaultPage: React.FC<VaultPageProps> = ({
                       type="text"
                       value={newAppName}
                       onChange={(e) => setNewAppName(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl bg-[#0b0d12]/70 text-xs text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b0d12]/70 text-xs text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
                     />
                   </div>
                   <div>
@@ -678,7 +436,7 @@ export const VaultPage: React.FC<VaultPageProps> = ({
                         setNewBundleId(e.target.value);
                         setNewAppGroup(`group.${e.target.value}`);
                       }}
-                      className="w-full px-3 py-2 rounded-xl bg-[#0b0d12]/70 text-xs text-white font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b0d12]/70 text-xs text-white font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
                     />
                   </div>
                   <div>
@@ -689,7 +447,7 @@ export const VaultPage: React.FC<VaultPageProps> = ({
                       type="text"
                       value={newAppGroup}
                       onChange={(e) => setNewAppGroup(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl bg-[#0b0d12]/70 text-xs text-white font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b0d12]/70 text-xs text-white font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
                     />
                   </div>
                   <div>
@@ -741,7 +499,7 @@ export const VaultPage: React.FC<VaultPageProps> = ({
                   <button
                     onClick={handleCreatePushProfile}
                     disabled={creatingProfile}
-                    className="px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-500 to-sky-500 hover:brightness-110 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                    className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-emerald-500 to-sky-500 hover:brightness-110 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                   >
                     {creatingProfile ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -751,11 +509,301 @@ export const VaultPage: React.FC<VaultPageProps> = ({
                     {t("asc_generate")}
                   </button>
                 </div>
+                </div>}
+              </details>
+            )}
+          </div>
+
+          {/* Managed automatically once Apple is connected, so folded away by default */}
+          <details open={!ascConfig} className="space-y-2.5">
+            <summary className={ascConfig ? "w-fit cursor-pointer px-3 py-1 text-[11px] font-semibold text-slate-400 hover:text-white" : "hidden"}>
+              {t("vault_stored")} ({certificates.length} · {profiles.length})
+            </summary>
+            {ascConfig && <p className="px-3 text-[11px] text-slate-400">{t("vault_stored_hint")}</p>}
+          {/* SECTION 1: SIGNING CERTIFICATES TABLE */}
+          <div className="rounded-xl bg-[#181c27] p-3 space-y-2">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-indigo-400" />
+                {t("certs_section")} ({certificates.length})
+              </h2>
+
+              {/* Inline Compact Borderless .p12 Import Bar */}
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  onClick={handlePickP12}
+                  className="px-3 py-1.5 rounded-lg bg-[#202534] hover:bg-[#272d40] text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FileKey2 className="w-3.5 h-3.5 text-indigo-400" />
+                  {p12Path ? p12Path.split(/[\\/]/).pop() : t("choose_p12")}
+                </button>
+                {p12Path && <><TonalPasswordInput
+                  value={p12Password}
+                  onChange={setP12Password}
+                  placeholder={t("p12_pass_ph")}
+                  className="w-48"
+                  inputClassName="py-1.5 rounded-lg"
+                />
+                <button
+                  onClick={handleImportP12}
+                  disabled={!p12Path || importingCert}
+                  className="px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  {importingCert ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Plus className="w-3.5 h-3.5" />
+                  )}
+                  {t("import_p12")}
+                </button></>}
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-[#11141c] overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400 bg-white/[0.025]">
+                      <th className="py-1.5 pl-4 pr-3">{t("col_cert_name")}</th>
+                      <th className="py-1.5 px-3">{t("type")}</th>
+                      <th className="py-1.5 px-3">{t("source")}</th>
+                      <th className="py-1.5 px-3">{t("col_team")}</th>
+                      <th className="py-1.5 px-3">{t("col_validity")}</th>
+                      <th className="py-1.5 px-3">{t("col_sha1")}</th>
+                      <th className="py-1.5 pl-3 pr-4 text-right whitespace-nowrap">{t("actions")}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {certificates.map((c) => (
+                      <tr
+                        key={c.id}
+                        className="odd:bg-white/[0.015] hover:bg-white/[0.045] transition-colors"
+                      >
+                        <td className="py-1.5 pl-4 pr-3 text-xs font-semibold text-white">
+                          {c.commonName}
+                        </td>
+                        <td className="py-1.5 px-3">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
+                              c.certType === "Distribution"
+                                ? "bg-emerald-500/15 text-emerald-300"
+                                : "bg-amber-500/15 text-amber-300"
+                            }`}
+                          >
+                            {c.certType}
+                          </span>
+                        </td>
+                        <td className="py-1.5 px-3">
+                          <span className="px-2 py-0.5 rounded-full bg-white/[0.06] text-slate-300 text-[10.5px] font-medium">
+                            {c.source === "keychain" ? "macOS Keychain" : c.source === "apple_api" ? "Apple API" : ".p12 Vault"}
+                          </span>
+                        </td>
+                        <td className="py-1.5 px-3 text-[11px] font-mono text-indigo-300">
+                          {c.teamId || "—"}
+                        </td>
+                        <td className="py-1.5 px-3 text-xs text-slate-300">
+                          {c.expiresAt && c.daysLeft < 0 ? (
+                            <span className="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 text-[10.5px] font-semibold">
+                              {lang === "vi" ? "Đã hết hạn" : "Expired"}
+                            </span>
+                          ) : c.daysLeft > 0 ? (
+                            `${c.daysLeft} ${t("days_left")}`
+                          ) : (
+                            t("check_validity")
+                          )}
+                        </td>
+                        <td className="py-1.5 px-3 text-[11px] font-mono text-slate-400">
+                          {c.sha1.slice(0, 12)}
+                        </td>
+                        <td className="py-1.5 pl-3 pr-4 text-right">
+                          {c.source !== "keychain" &&
+                            (confirmDeleteId === `cert:${c.id}` ? (
+                              <button
+                                onClick={async () => {
+                                  setConfirmDeleteId(null);
+                                  await api.removeCertificate(c.id);
+                                  await onRefreshVault();
+                                }}
+                                className="px-2 py-1 rounded-lg bg-rose-500/25 hover:bg-rose-500/35 text-rose-200 text-[10.5px] font-bold cursor-pointer"
+                              >
+                                {t("delete")}?
+                              </button>
+                            ) : (
+                              <button
+                                onClick={() => {
+                                  setConfirmDeleteId(`cert:${c.id}`);
+                                  setTimeout(
+                                    () =>
+                                      setConfirmDeleteId((cur) =>
+                                        cur === `cert:${c.id}` ? null : cur
+                                      ),
+                                    3000
+                                  );
+                                }}
+                                className="p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
+                                title={t("delete")}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            ))}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          {/* SECTION 2: PROVISIONING PROFILES TABLE */}
+          <div className="rounded-xl bg-[#181c27] p-3 space-y-2">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
+                <Shield className="w-4 h-4 text-sky-400" />
+                {t("profiles_section")} ({profiles.length})
+              </h2>
+              <button
+                onClick={handleImportProfile}
+                className="px-3 py-1.5 rounded-lg bg-sky-500/18 hover:bg-sky-500/28 text-sky-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                {t("import_profile")}
+              </button>
+            </div>
+
+            {profiles.length === 0 ? (
+              <div className="px-3 py-2.5 rounded-xl bg-[#11141c] text-xs text-slate-400 flex items-center justify-between gap-3 flex-wrap">
+                <p>{t(ascConfig ? "no_profiles_auto" : "no_profiles")}</p>
+                {!ascConfig && <button
+                  type="button"
+                  onClick={() => openApplePage("https://developer.apple.com/account/resources/profiles/list")}
+                  className="inline-flex items-center gap-1.5 text-sky-300 hover:text-sky-200 font-semibold cursor-pointer"
+                >
+                  {t("open_apple_profiles")} <ExternalLink className="w-3.5 h-3.5" />
+                </button>}
+              </div>
+            ) : (
+              <div className="rounded-xl bg-[#11141c] overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="text-[10.5px] font-bold uppercase tracking-wider text-slate-400 bg-white/[0.025]">
+                        <th className="py-1.5 pl-4 pr-3">{t("col_profile_name")}</th>
+                        <th className="py-1.5 px-3">{t("col_app_id")}</th>
+                        <th className="py-1.5 px-3">{t("type")}</th>
+                        <th className="py-1.5 px-3">{t("col_push")}</th>
+                        <th className="py-1.5 px-3">{t("col_groups")}</th>
+                        <th className="py-1.5 px-3">{t("col_sender_photo")}</th>
+                        <th className="py-1.5 px-3">{t("col_devices_exp")}</th>
+                        <th className="py-1.5 pl-3 pr-4 text-right whitespace-nowrap">{t("actions")}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {profiles.map((p) => (
+                        <tr
+                          key={p.id}
+                          className="odd:bg-white/[0.015] hover:bg-white/[0.045] transition-colors"
+                        >
+                          <td className="py-1.5 pl-4 pr-3 text-xs font-semibold text-white">
+                            {p.name}
+                          </td>
+                          <td className="py-1.5 px-3 text-[11px] font-mono text-slate-300">
+                            {p.appId}
+                          </td>
+                          <td className="py-1.5 px-3">
+                            <span className="whitespace-nowrap px-2 py-0.5 rounded-full bg-indigo-500/18 text-indigo-300 text-[10.5px] font-semibold">
+                              {p.profileType}
+                            </span>
+                          </td>
+                          <td className="py-1.5 px-3">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
+                                p.apsEnvironment === "production"
+                                  ? "bg-emerald-500/15 text-emerald-300"
+                                  : "bg-amber-500/15 text-amber-300"
+                              }`}
+                            >
+                              {p.apsEnvironment ?? t("none")}
+                            </span>
+                          </td>
+                          <td className="py-1.5 px-3">
+                            <span
+                              title={p.appGroups.join(", ")}
+                              className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
+                                p.appGroups.length > 0
+                                  ? "bg-emerald-500/15 text-emerald-300"
+                                  : "bg-white/[0.06] text-slate-400"
+                              }`}
+                            >
+                              {p.appGroups.length > 0 ? `${p.appGroups.length} ✓` : "0"}
+                            </span>
+                          </td>
+                          <td className="py-1.5 px-3">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold ${
+                                p.communicationNotifications
+                                  ? "bg-emerald-500/15 text-emerald-300"
+                                  : "bg-white/[0.06] text-slate-400"
+                              }`}
+                            >
+                              {p.communicationNotifications ? `${t("yes")} ✓` : t("no")}
+                            </span>
+                          </td>
+                          <td className="py-1.5 px-3 text-xs text-slate-300 whitespace-nowrap">
+                            {p.expiresAt && p.daysLeft < 0 ? (
+                              <span className="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 text-[10.5px] font-semibold">
+                                {lang === "vi" ? "Đã hết hạn" : "Expired"}
+                              </span>
+                            ) : (
+                              <>
+                                {p.provisionedDevices.length} {t("devices_word")} · {p.daysLeft}{" "}
+                                {t("days_left")}
+                              </>
+                            )}
+                          </td>
+                          <td className="py-1.5 pl-3 pr-4 text-right">
+                            {confirmDeleteId === `prof:${p.id}` ? (
+                              <button
+                                onClick={async () => {
+                                  setConfirmDeleteId(null);
+                                  await api.removeProfile(p.id);
+                                  await onRefreshVault();
+                                }}
+                                className="px-2 py-1 rounded-lg bg-rose-500/25 hover:bg-rose-500/35 text-rose-200 text-[10.5px] font-bold cursor-pointer"
+                              >
+                                {t("delete")}?
+                              </button>
+                            ) : (
+                              <button
+                                onClick={() => {
+                                  setConfirmDeleteId(`prof:${p.id}`);
+                                  setTimeout(
+                                    () =>
+                                      setConfirmDeleteId((cur) =>
+                                        cur === `prof:${p.id}` ? null : cur
+                                      ),
+                                    3000
+                                  );
+                                }}
+                                className="p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
+                                title={t("delete")}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             )}
           </div>
+          </details>
         </div>
       </div>
-    </div>
+      {children}
+    </dialog>
   );
 };

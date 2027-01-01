@@ -82,6 +82,39 @@ pub fn suggest_pair(
     None
 }
 
+/// Whether an explicit Ad Hoc profile allows this certificate to sign this app for every target.
+pub fn profile_covers(
+    profile: &VaultProfile,
+    cert: &VaultCertificate,
+    bundle_id: &str,
+    targets: &[String],
+) -> bool {
+    profile.profile_type == "Ad Hoc"
+        && profile.bundle_id_pattern == bundle_id
+        && !expired(&profile.expires_at, profile.days_left)
+        && Path::new(&profile.file_path).is_file()
+        && authorizes(profile, cert)
+        && targets.iter().all(|target| {
+            profile
+                .provisioned_devices
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(target))
+        })
+}
+
+pub fn authorizes(profile: &VaultProfile, cert: &VaultCertificate) -> bool {
+    let fingerprint = if cert.source == "keychain" {
+        &cert.sha1
+    } else {
+        &cert.fingerprint_sha256
+    };
+    !fingerprint.is_empty()
+        && profile
+            .certificate_fingerprints
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(fingerprint))
+}
+
 pub fn bundle_id<'a>(original: &'a str, options: &'a SigningOptions) -> &'a str {
     match options.bundle_id_mode {
         BundleIdMode::PreserveOriginal => original,

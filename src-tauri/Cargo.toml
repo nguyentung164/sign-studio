@@ -1,6 +1,6 @@
 [package]
 name = "sign-studio"
-version = "1.0.6"
+version = "1.0.7"
 description = "SignStudio — Cross-platform iOS IPA Signer, Tweak Injector, GitHub IPA Builder & Multi-Device Installer"
 authors = ["Quang Tung Nguyen"]
 edition = "2021"
@@ -28,6 +28,7 @@ base64 = "0.22"
 plist = "1"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 walkdir = "2"
+fs2 = "0.4"
 tempfile = "3"
 ar = "0.9"
 tar = "0.4"
@@ -35,7 +36,8 @@ flate2 = "1"
 xz2 = "0.1"
 ruzstd = "0.7"
 goblin = "0.10"
-apple-codesign = "0.29"
+# Without default features: notarization pulls in the AWS SDK and breaks the SRP crate used for Apple ID sign-in.
+apple-codesign = { version = "0.29", default-features = false }
 x509-certificate = "0.24"
 idevice = { version = "0.1.69", default-features = false, features = ["usbmuxd", "installation_proxy", "afc", "syslog_relay", "rustls", "ring"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
@@ -50,5 +52,9 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 rsa = "0.9"
 sha1 = "0.10"
 zeroize = "1"
+# Apple ID sign-in. The signing key and session stay in our own credential store.
+isideload = { version = "1.0.4", default-features = false, features = ["install", "tokio-mt"] }
+rootcause = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"

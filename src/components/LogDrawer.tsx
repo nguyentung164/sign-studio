@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Check, Copy, Search, Terminal, Trash2, X } from "lucide-react";
 import { useI18n } from "../lib/i18n";
+import { redactLog } from "../lib/redactLog";
 import type { LogEvent } from "../types";
 
 interface LogDrawerProps {
@@ -46,7 +47,7 @@ export const LogDrawer: React.FC<LogDrawerProps> = ({
     const text = filtered
       .map((l) => `[${l.timestamp}] [${l.level.toUpperCase()}] [${l.stage}] ${l.message}`)
       .join("\n");
-    await navigator.clipboard.writeText(text);
+    await navigator.clipboard.writeText(redactLog(text));
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   };
@@ -65,7 +66,7 @@ export const LogDrawer: React.FC<LogDrawerProps> = ({
   };
 
   return (
-    <div className="mx-3 mb-3 rounded-2xl bg-[#080a0f] shadow-2xl shadow-black/50 flex flex-col shrink-0 overflow-hidden">
+    <div className="anim-sheet mx-3 mb-3 rounded-2xl bg-[#080a0f] shadow-2xl shadow-black/50 flex flex-col shrink-0 overflow-hidden">
       {/* Borderless Log Sheet Header */}
       <div className="px-4 py-2.5 bg-[#11141c] flex items-center justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">

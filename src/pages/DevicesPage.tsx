@@ -11,26 +11,42 @@ import {
   Usb,
   Wifi,
 } from "lucide-react";
+import { InstallHistory } from "../components/InstallHistory";
+import { PendingDevices } from "../components/PendingDevices";
+import type { PendingDevice } from "../lib/deviceEvents";
 import { TonalCheckbox } from "../components/FormControls";
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
-import type { DeviceInfo, InstalledAppInfo, VaultProfile } from "../types";
+import type { ClaimOperation } from "../lib/renewals";
+import type { AppleIdConfig, DeviceInfo, InstalledAppInfo, VaultProfile } from "../types";
 
 interface DevicesPageProps {
   devices: DeviceInfo[];
+  pendingDevices: PendingDevice[];
   activeProfile: VaultProfile | null;
   selectedDeviceUdids: string[];
   onToggleDevice: (udid: string) => void;
-  onRefreshDevices: () => Promise<void>;
+  onRefreshDevices: () => Promise<unknown>;
+  onRestore: (id: string) => Promise<void>;
+  appleId: AppleIdConfig | null;
+  claim: ClaimOperation;
+  reconnect: () => Promise<boolean>;
+  busy: boolean;
   onNotify: (msg: string, type?: "success" | "error") => void;
 }
 
 export const DevicesPage: React.FC<DevicesPageProps> = ({
   devices,
+  pendingDevices,
   activeProfile,
   selectedDeviceUdids,
   onToggleDevice,
   onRefreshDevices,
+  onRestore,
+  appleId,
+  claim,
+  reconnect,
+  busy,
   onNotify,
 }) => {
   const { t } = useI18n();
@@ -48,6 +64,8 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   // Clear stale apps/syslog if the selected device disconnects
   useEffect(() => {
     if (activeUdid && !devices.some((d) => d.udid === activeUdid)) {
+      requestId.current++;
+      setLoadingApps(false);
       setActiveUdid(devices[0]?.udid ?? null);
       setApps([]);
       setSyslog([]);
@@ -55,16 +73,21 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
     }
   }, [devices, activeUdid]);
 
+  const requestId = React.useRef(0);
   const handleLoadApps = async (udid: string) => {
+    const request = ++requestId.current;
+    setApps([]);
+    setConfirmUninstallBid(null);
+    setSyslog([]);
     setActiveUdid(udid);
     setLoadingApps(true);
     try {
       const list = await api.listDeviceApps(udid);
-      setApps(list);
+      if (requestId.current === request) setApps(list);
     } catch (e: unknown) {
       onNotify(String(e), "error");
     } finally {
-      setLoadingApps(false);
+      if (requestId.current === request) setLoadingApps(false);
     }
   };
 
@@ -106,7 +129,7 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
   return (
     <div className="h-full overflow-y-auto px-3.5 pb-3">
       <div className="rounded-[18px] bg-[#11141c] p-3.5 min-h-full">
-        <div className="max-w-6xl mx-auto space-y-2.5">
+        <div className="stagger max-w-6xl mx-auto space-y-2.5">
           {/* Header */}
           <div className="flex items-center justify-between gap-4 flex-wrap">
             <h1 className="text-sm font-bold text-white flex items-center gap-2" title={t("dev_desc")}>
@@ -122,8 +145,13 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
             </button>
           </div>
 
+
+          {pendingDevices.length > 0 && <div className="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-2">
+            <PendingDevices devices={pendingDevices} />
+          </div>}
+
           {/* BORDERLESS DEVICES TABLE */}
-          {devices.length === 0 ? (
+          {devices.length === 0 ? pendingDevices.length > 0 ? null : (
             <div className="p-5 rounded-xl bg-[#181c27] text-center text-xs text-slate-400">
               {t("dev_empty")}
             </div>
@@ -156,8 +184,9 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
                       return (
                         <tr
                           key={dev.udid}
+                          title={dev.paired ? undefined : t("device_wait_trust")}
                           onClick={() => handleLoadApps(dev.udid)}
-                          className={`cursor-pointer transition-colors ${
+                          className={`anim-rise cursor-pointer transition-colors ${
                             active
                               ? "bg-sky-500/[0.11]"
                               : "odd:bg-white/[0.015] hover:bg-white/[0.045]"
@@ -240,9 +269,12 @@ export const DevicesPage: React.FC<DevicesPageProps> = ({
             </div>
           )}
 
+          <InstallHistory onRestore={onRestore} devices={devices} appleId={appleId} claim={claim}
+            reconnect={reconnect} busy={busy} notify={onNotify} />
+
           {/* Selected Device Details: Installed Apps Table + Syslog */}
           {selectedDevice && (
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               {/* Installed Apps Borderless Table */}
               <div className="p-3 rounded-xl bg-[#181c27] flex flex-col h-[340px]">
                 <div className="flex items-center justify-between mb-3">

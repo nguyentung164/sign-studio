@@ -4,6 +4,38 @@ use crate::models::{
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::path::Path;
+use anyhow::{ensure, Result};
+
+/// Expensive file checks are deliberately separate from the UI's live
+/// readiness check and candidate certificate/profile search.
+pub fn validate_inputs(
+    ipa: &IpaInfo,
+    options: &SigningOptions,
+    targets: &[String],
+    storage: &crate::storage::Storage,
+) -> Result<()> {
+    ensure!(!ipa.is_encrypted, "Encrypted IPA. Select an unencrypted build you can sign.");
+    if options.signing_mode == SigningMode::NormalInstall {
+        ensure!(
+            options.tweaks.is_empty() && !options.sideload_spoofer && !options.enable_file_sharing
+                && (options.bundle_id_mode != BundleIdMode::Custom || bundle_id(&ipa.bundle_id, options) == ipa.bundle_id)
+                && [&options.custom_display_name, &options.custom_icon_path, &options.custom_min_ios, &options.custom_version]
+                    .into_iter().all(|v| v.as_deref().is_none_or(|s| s.trim().is_empty())),
+            "Direct install preserves the original IPA. Clear customizations or select Sign & Install."
+        );
+        return crate::ipa::verify_signed_ipa(Path::new(&ipa.path), &ipa.bundle_id, targets);
+    }
+    let output = options.output_dir.as_deref().filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            if options.signing_mode != SigningMode::ExportIpa && !targets.is_empty() && storage.auto_cleanup_after_install() {
+                std::env::temp_dir()
+            } else {
+                storage.builds_dir()
+            }
+        });
+    crate::ipa::validate_payload(ipa, options, &output, &storage.frameworks_dir())
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,7 +60,10 @@ pub fn can_install_directly(ipa: &IpaInfo, targets: &[String]) -> bool {
             matches!(
                 profile.profile_type.as_str(),
                 "Ad Hoc" | "Development" | "Enterprise"
-            ) && matches_bundle(&profile.bundle_id_pattern, &ipa.bundle_id)
+            ) && (matches_bundle(&profile.bundle_id_pattern, &ipa.bundle_id)
+                // Signed with another App ID to keep notifications. The signature itself is checked before installing.
+                || (profile.profile_type == "Ad Hoc" && !profile.bundle_id_pattern.contains('*')
+                    && profile.aps_environment.as_deref() == Some("production")))
                 && DateTime::parse_from_rfc3339(&profile.expires_at)
                     .is_ok_and(|date| date > Utc::now())
                 && (profile.profile_type == "Enterprise"
@@ -57,10 +92,10 @@ pub fn suggest_pair(
     let mut candidates: Vec<_> = profiles
         .iter()
         .filter(|profile| {
-            matches_bundle(
-                &profile.bundle_id_pattern,
-                bundle_id(&ipa.bundle_id, options),
-            )
+            let bundle = bundle_id(&ipa.bundle_id, options);
+            matches_bundle(&profile.bundle_id_pattern, bundle)
+                // Only offer App IDs made for this app. Two apps with one identifier would share their data.
+                || (options.keep_notifications && profile.bundle_id_pattern.starts_with(&format!("{bundle}.")))
         })
         .collect();
     candidates.sort_by_key(|profile| (profile.is_wildcard, std::cmp::Reverse(profile.days_left)));
@@ -80,6 +115,14 @@ pub fn suggest_pair(
         }
     }
     None
+}
+
+/// Whether a profile can deliver production push to an app that keeps its original Bundle ID.
+/// iOS compares the signed application identifier with the profile, not with Info.plist.
+pub fn supports_push(profile: &VaultProfile, bundle_id: &str) -> bool {
+    matches!(profile.profile_type.as_str(), "Ad Hoc" | "Enterprise")
+        && profile.aps_environment.as_deref() == Some("production")
+        && (!profile.is_wildcard || matches_bundle(&profile.bundle_id_pattern, bundle_id))
 }
 
 /// Whether an explicit Ad Hoc profile allows this certificate to sign this app for every target.
@@ -192,7 +235,11 @@ pub fn check(
     if profile.profile_type == "App Store" {
         add("profile_store", None);
     }
-    if !matches_bundle(&profile.bundle_id_pattern, bundle) {
+    if options.keep_notifications {
+        if !supports_push(profile, bundle) {
+            add("profile_push", Some(profile.name.clone()));
+        }
+    } else if !matches_bundle(&profile.bundle_id_pattern, bundle) {
         add("profile_bundle", Some(profile.bundle_id_pattern.clone()));
     }
     if let Some(cert) = cert {

@@ -2,17 +2,21 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "SignStudio — iOS IPA Signer & Tweak Studio",
         "width": 1340,
         "height": 860,
         "minWidth": 1060,
         "minHeight": 700,
         "resizable": true,
+        "visible": false,
         "decorations": true,
         "shadow": false,
+        "theme": "Dark",
+        "backgroundColor": "#0b0d12",
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
-        "trafficLightPosition": { "x": 14, "y": 28 }
+        "trafficLightPosition": { "x": 14, "y": 20 }
       }
     ]
   },

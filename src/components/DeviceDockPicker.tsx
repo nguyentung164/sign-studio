@@ -2,10 +2,13 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ChevronUp, RefreshCw, Search, Smartphone, Usb, Wifi } from "lucide-react";
 import { useI18n } from "../lib/i18n";
 import type { DeviceInfo, VaultProfile } from "../types";
+import type { PendingDevice } from "../lib/deviceEvents";
 import { TonalCheckbox } from "./FormControls";
+import { PendingDevices } from "./PendingDevices";
 
 interface DeviceDockPickerProps {
   devices: DeviceInfo[];
+  pending: PendingDevice[];
   selectedUdids: string[];
   activeProfile: VaultProfile | null;
   disabled?: boolean;
@@ -23,6 +26,7 @@ interface DeviceDockPickerProps {
  */
 export const DeviceDockPicker: React.FC<DeviceDockPickerProps> = ({
   devices,
+  pending,
   selectedUdids,
   activeProfile,
   disabled = false,
@@ -85,7 +89,8 @@ export const DeviceDockPicker: React.FC<DeviceDockPickerProps> = ({
         {t("target_devices")}
       </span>
 
-      {devices.length === 0 ? (
+      <PendingDevices devices={pending} compact />
+      {devices.length === 0 ? pending.length > 0 ? null : (
         <span className="text-[11px] text-slate-500 px-2.5 py-1.5 rounded-lg bg-[#202534]">
           {t("no_devices_short")}
         </span>
@@ -102,7 +107,7 @@ export const DeviceDockPicker: React.FC<DeviceDockPickerProps> = ({
                 disabled={disabled}
                 onClick={() => onToggleDevice(dev.udid)}
                 title={missing ? t("not_in_profile_tip") : `${dev.name} · iOS ${dev.iosVersion}`}
-                className={`px-2.5 py-1.5 rounded-lg text-[11px] flex items-center gap-1.5 transition-all shrink-0 cursor-pointer disabled:opacity-50 ${
+                className={`anim-pop px-2.5 py-1.5 rounded-lg text-[11px] flex items-center gap-1.5 transition-colors shrink-0 cursor-pointer disabled:opacity-50 ${
                   selected
                     ? "bg-sky-500/20 text-sky-100 font-semibold"
                     : "bg-[#202534] text-slate-300 hover:bg-[#272d40] hover:text-white font-medium"

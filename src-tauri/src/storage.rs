@@ -1,5 +1,5 @@
 use crate::credentials;
-use crate::models::{AppDatabase, AppPreset, AscConfig, AltStoreSource, VaultCertificate, VaultProfile};
+use crate::models::{AppDatabase, AppPreset, AppleIdConfig, AscConfig, VaultCertificate, VaultProfile};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use std::fs;
@@ -81,6 +81,11 @@ pub struct Storage {
 }
 
 impl Storage {
+    #[cfg(test)]
+    pub(crate) fn for_test(base_dir: PathBuf) -> Self {
+        Self { base_dir, db: Mutex::new(AppDatabase::default()) }
+    }
+
     pub fn init() -> Result<Self> {
         let base_dir = dirs::data_local_dir()
             .or_else(dirs::home_dir)
@@ -298,6 +303,17 @@ impl Storage {
         Ok(profile)
     }
 
+    /// Apple issues a new profile on every renewal. Drops expired ones that this profile replaces.
+    pub fn remove_superseded_profiles(&self, current: &VaultProfile) -> Result<()> {
+        let now = Utc::now();
+        let old: Vec<_> = self.snapshot().profiles.into_iter().filter(|profile| {
+            profile.id != current.id && profile.team_id == current.team_id && profile.profile_type == current.profile_type
+                && profile.bundle_id_pattern == current.bundle_id_pattern
+                && DateTime::parse_from_rfc3339(&profile.expires_at).is_ok_and(|expiry| expiry < now)
+        }).collect();
+        old.iter().try_for_each(|profile| self.remove_profile(&profile.id))
+    }
+
     pub fn remove_profile(&self, id: &str) -> Result<()> {
         let mut db = self.db.lock().unwrap();
         if let Some(pos) = db.profiles.iter().position(|p| p.id == id) {
@@ -359,24 +375,17 @@ impl Storage {
         self.db.lock().unwrap().asc_config.clone()
     }
 
-    pub fn add_altstore_source(&self, source: AltStoreSource) -> Result<AltStoreSource> {
+    pub fn set_apple_id(&self, config: Option<AppleIdConfig>) -> Result<()> {
         let mut db = self.db.lock().unwrap();
-        db.altstore_sources.retain(|s| s.url != source.url && s.id != source.id);
-        db.altstore_sources.push(source.clone());
-        self.save_locked(&db)?;
-        Ok(source)
+        let mut next = db.clone();
+        next.apple_id = config;
+        self.save_locked(&next)?;
+        *db = next;
+        Ok(())
     }
 
-    pub fn remove_altstore_source(&self, id: &str) -> Result<()> {
-        let mut db = self.db.lock().unwrap();
-        db.altstore_sources.retain(|s| s.id != id);
-        self.save_locked(&db)
-    }
-
-    pub fn set_github_token(&self, token: Option<String>) -> Result<()> {
-        let mut db = self.db.lock().unwrap();
-        db.github_token = token;
-        self.save_locked(&db)
+    pub fn get_apple_id(&self) -> Option<AppleIdConfig> {
+        self.db.lock().unwrap().apple_id.clone()
     }
 
     pub fn set_auto_cleanup(&self, enabled: bool) -> Result<()> {

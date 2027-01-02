@@ -1,8 +1,11 @@
 use crate::models::{BundleIdMode, IpaInfo, PluginInfo, SigningOptions};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
+
+mod validation;
+pub(crate) use validation::{earliest_expiry, check_space, validate_component, inspect_library, validate_archive, validate_payload, verify_signed_ipa, MAX_IPA_BYTES};
 use base64::Engine;
 use flate2::{read::DeflateDecoder, write::ZlibEncoder, Compression};
-use goblin::mach::{Mach, MachO};
+use goblin::mach::MachO;
 use plist::{Dictionary, Value};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -19,20 +22,7 @@ pub fn inspect_ipa(path: &Path) -> Result<IpaInfo> {
     let file = File::open(path)?;
     let mut archive = ZipArchive::new(file).context("Invalid IPA/ZIP archive")?;
 
-    // Locate Payload/<App>.app/Info.plist
-    let mut app_prefix: Option<String> = None;
-    for i in 0..archive.len() {
-        let f = archive.by_index(i)?;
-        let name = f.name().to_string();
-        if name.starts_with("Payload/") && name.ends_with(".app/Info.plist") {
-            let parts: Vec<&str> = name.split('/').collect();
-            if parts.len() == 3 {
-                app_prefix = Some(format!("Payload/{}/", parts[1]));
-                break;
-            }
-        }
-    }
-    let app_prefix = app_prefix.ok_or_else(|| anyhow!("No Payload/*.app/Info.plist found inside IPA"))?;
+    let (app_prefix, expanded_size) = validation::app_root(&mut archive)?;
 
     let info_plist_bytes = read_zip_entry(&mut archive, &format!("{}Info.plist", app_prefix))?;
     let info_val: Value = plist::from_bytes(&info_plist_bytes).context("Failed parsing Info.plist")?;
@@ -41,16 +31,22 @@ pub fn inspect_ipa(path: &Path) -> Result<IpaInfo> {
         .ok_or_else(|| anyhow!("Info.plist root is not a dictionary"))?;
 
     let bundle_id = get_str(info, "CFBundleIdentifier").unwrap_or_default();
+    ensure!(is_valid_bundle_id(&bundle_id), "Invalid or missing CFBundleIdentifier in {app_prefix}Info.plist");
+    validation::validate_platform(info)?;
     let app_name = get_str(info, "CFBundleName").unwrap_or_else(|| bundle_id.clone());
     let display_name = get_str(info, "CFBundleDisplayName").unwrap_or_else(|| app_name.clone());
     let version = get_str(info, "CFBundleShortVersionString").unwrap_or_else(|| "1.0".into());
     let build_number = get_str(info, "CFBundleVersion").unwrap_or_else(|| "1".into());
     let min_ios_version = get_str(info, "MinimumOSVersion").unwrap_or_else(|| "14.0".into());
     let executable_name = get_str(info, "CFBundleExecutable").unwrap_or_default();
+    validation::validate_component(&executable_name).context("Invalid or missing CFBundleExecutable")?;
     let file_sharing_enabled = info
         .get("UIFileSharingEnabled")
         .and_then(|v| v.as_boolean())
         .unwrap_or(false);
+    let device_families = info.get("UIDeviceFamily").and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_unsigned_integer).collect())
+        .unwrap_or_default();
     let supported_devices = info
         .get("UISupportedDevices")
         .and_then(|v| v.as_array())
@@ -109,37 +105,30 @@ pub fn inspect_ipa(path: &Path) -> Result<IpaInfo> {
     // Parse plugin Info.plists
     let mut plugins = Vec::new();
     for (appex_name, plist_entry) in plugin_plists {
-        if let Ok(bytes) = read_zip_entry(&mut archive, &plist_entry) {
-            if let Ok(val) = plist::from_bytes::<Value>(&bytes) {
-                if let Some(dict) = val.as_dictionary() {
-                    let p_bundle_id = get_str(dict, "CFBundleIdentifier").unwrap_or_default();
-                    let ext_point = dict
-                        .get("NSExtension")
-                        .and_then(|v| v.as_dictionary())
-                        .and_then(|d| get_str(d, "NSExtensionPointIdentifier"))
-                        .unwrap_or_default();
-                    let (category, is_notification) = classify_extension(&ext_point, &appex_name);
-                    plugins.push(PluginInfo {
-                        name: appex_name.clone(),
-                        path_in_app: format!("PlugIns/{}", appex_name),
-                        bundle_id: p_bundle_id,
-                        extension_point: ext_point,
-                        category,
-                        is_notification,
-                    });
-                }
-            }
-        }
+        let bytes = read_zip_entry(&mut archive, &plist_entry)?;
+        let dict: Dictionary = plist::from_bytes(&bytes)
+            .with_context(|| format!("Invalid extension metadata: {plist_entry}"))?;
+        let p_bundle_id = get_str(&dict, "CFBundleIdentifier").unwrap_or_default();
+        let ext_point = dict.get("NSExtension")
+            .and_then(Value::as_dictionary)
+            .and_then(|d| get_str(d, "NSExtensionPointIdentifier"))
+            .unwrap_or_default();
+        let (category, is_notification) = classify_extension(&ext_point, &appex_name);
+        plugins.push(PluginInfo {
+            name: appex_name.clone(),
+            path_in_app: format!("PlugIns/{appex_name}"),
+            bundle_id: p_bundle_id,
+            extension_point: ext_point,
+            category,
+            is_notification,
+        });
     }
     plugins.sort_by(|a, b| b.is_notification.cmp(&a.is_notification).then(a.name.cmp(&b.name)));
 
     // Inspect a bounded prefix of the main executable for encryption and signature metadata.
-    let (is_encrypted, has_signature) = if !executable_name.is_empty() {
-        let exec_entry = format!("{}{}", app_prefix, executable_name);
-        zip_macho_metadata(&mut archive, &exec_entry).unwrap_or_default()
-    } else {
-        (false, false)
-    };
+    let exec_entry = format!("{app_prefix}{executable_name}");
+    let (is_encrypted, has_signature) = validation::inspect_binary(&mut archive, &exec_entry, false)
+        .map_err(|e| anyhow!("Invalid iOS executable {exec_entry}: {e:#}"))?;
     let embedded_profile = if has_signature && !is_encrypted {
         archive.by_name(&format!("{app_prefix}embedded.mobileprovision")).ok().and_then(|entry| {
             const LIMIT: u64 = 2 * 1024 * 1024;
@@ -171,6 +160,9 @@ pub fn inspect_ipa(path: &Path) -> Result<IpaInfo> {
     dylibs.dedup();
 
     Ok(IpaInfo {
+        source_hash: None,
+        device_families,
+        expanded_size,
         path: path.to_string_lossy().to_string(),
         file_name: path
             .file_name()
@@ -196,46 +188,7 @@ pub fn inspect_ipa(path: &Path) -> Result<IpaInfo> {
 }
 
 fn read_zip_entry(archive: &mut ZipArchive<File>, name: &str) -> Result<Vec<u8>> {
-    let mut entry = archive.by_name(name)?;
-    let mut buf = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut buf)?;
-    Ok(buf)
-}
-
-fn zip_macho_metadata(archive: &mut ZipArchive<File>, name: &str) -> Result<(bool, bool)> {
-    let mut entry = archive.by_name(name)?;
-    let size = entry.size();
-    let mut buf = vec![0u8; (size.min(1024 * 1024)) as usize];
-    entry.read_exact(&mut buf)?;
-    Ok(macho_metadata(&buf, size))
-}
-
-fn macho_metadata(bytes: &[u8], size: u64) -> (bool, bool) {
-    match Mach::parse_lossy(bytes) {
-        Ok(Mach::Binary(macho)) => single_macho_metadata(&macho, size),
-        Ok(Mach::Fat(fat)) => {
-            use goblin::mach::fat::{SIZEOF_FAT_ARCH, SIZEOF_FAT_HEADER};
-            let available = bytes.len().saturating_sub(SIZEOF_FAT_HEADER) / SIZEOF_FAT_ARCH;
-            if fat.narches > available.min(64) {
-                return (false, false);
-            }
-            let mut encrypted = false;
-            let mut signed = fat.narches > 0;
-            for arch in fat.iter_arches() {
-                let flags = arch.ok().and_then(|arch| {
-                    let offset = arch.offset as usize;
-                    let end = offset.checked_add(arch.size as usize)?;
-                    if end as u64 > size { return None; }
-                    let prefix = bytes.get(offset..end.min(bytes.len()))?;
-                    MachO::parse_lossy(prefix, 0).ok().map(|macho| single_macho_metadata(&macho, u64::from(arch.size)))
-                });
-                encrypted |= flags.is_some_and(|(encrypted, _)| encrypted);
-                signed &= flags.is_some_and(|(_, signed)| signed);
-            }
-            (encrypted, signed)
-        }
-        Err(_) => (false, false),
-    }
+    validation::read_bounded(archive, name, 8 * 1024 * 1024)
 }
 
 fn single_macho_metadata(macho: &MachO, size: u64) -> (bool, bool) {
@@ -257,6 +210,9 @@ fn single_macho_metadata(macho: &MachO, size: u64) -> (bool, bool) {
 #[cfg(test)]
 #[test]
 fn macho_signature_metadata_requires_a_valid_range_and_detects_encryption() {
+    fn macho_metadata(mut bytes: &[u8], size: u64) -> (bool, bool) {
+        validation::inspect_slice(&mut bytes, size, false).unwrap_or_default()
+    }
     fn put(buf: &mut [u8], offset: usize, value: u32) {
         buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
@@ -392,9 +348,12 @@ pub fn normalize_apple_png(data: &[u8]) -> Result<Vec<u8>> {
     }
 
     // Raw deflate decompress (no zlib header in Apple CgBI)
-    let mut decoder = DeflateDecoder::new(&idat_all[..]);
+    ensure!((1..=4096).contains(&width) && (1..=4096).contains(&height), "Invalid icon dimensions");
+    let expected = (u64::from(width) * 4 + 1) * u64::from(height);
+    let mut decoder = DeflateDecoder::new(&idat_all[..]).take(expected + 1);
     let mut raw = Vec::new();
     decoder.read_to_end(&mut raw)?;
+    ensure!(raw.len() as u64 == expected, "Invalid icon data length");
 
     // Convert BGRA -> RGBA per scanline (4 bytes per pixel + 1 filter byte)
     let stride = (width as usize) * 4 + 1;
@@ -450,11 +409,14 @@ pub fn unpack_ipa(ipa_path: &Path, work_dir: &Path) -> Result<PathBuf> {
     let file = File::open(ipa_path).with_context(|| format!("Failed opening {:?}", ipa_path))?;
     let mut archive = ZipArchive::new(file)?;
 
+    let (_, required) = validation::app_root(&mut archive)?;
+    fs::create_dir_all(work_dir)?;
+    ensure!(!work_dir.is_symlink() && fs::read_dir(work_dir)?.next().is_none(),
+        "IPA extraction requires a dedicated, empty directory");
+    validation::check_space(work_dir, required)?;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-            continue;
-        };
+        let entry = archive.by_index(i)?;
+        let rel_path = entry.enclosed_name().context("Unsafe IPA path")?;
         // Skip macOS archive metadata junk
         if rel_path
             .components()
@@ -469,29 +431,16 @@ pub fn unpack_ipa(ipa_path: &Path, work_dir: &Path) -> Result<PathBuf> {
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
             }
+            let mut outfile = File::create_new(&out_path)?;
             #[cfg(unix)]
-            {
-                if let Some(mode) = entry.unix_mode() {
-                    if (mode & 0o170000) == 0o120000 {
-                        let mut target = String::new();
-                        entry.read_to_string(&mut target)?;
-                        let target = target.trim();
-                        if !target.is_empty() && !target.starts_with('/') {
-                            let _ = fs::remove_file(&out_path);
-                            let _ = std::os::unix::fs::symlink(target, &out_path);
-                            continue;
-                        }
-                    }
-                }
-            }
-            let mut outfile = File::create(&out_path)?;
-            std::io::copy(&mut entry, &mut outfile)?;
+            let mode = entry.unix_mode();
+            let size = entry.size();
+            let written = std::io::copy(&mut entry.take(size + 1), &mut outfile)?;
+            ensure!(written == size, "Invalid ZIP size for {}", rel_path.display());
             #[cfg(unix)]
-            {
+            if let Some(mode) = mode {
                 use std::os::unix::fs::PermissionsExt;
-                if let Some(mode) = entry.unix_mode() {
-                    let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode));
-                }
+                fs::set_permissions(&out_path, fs::Permissions::from_mode((mode & 0o755) | 0o600))?;
             }
         }
     }
@@ -504,14 +453,16 @@ pub fn find_app_bundle(work_dir: &Path) -> Result<PathBuf> {
     if !payload.exists() {
         return Err(anyhow!("Payload directory missing after unpacking IPA"));
     }
+    let mut app = None;
     for entry in fs::read_dir(&payload)? {
         let entry = entry?;
         let p = entry.path();
         if p.is_dir() && p.extension().and_then(|s| s.to_str()) == Some("app") {
-            return Ok(p);
+            ensure!(app.is_none(), "Multiple apps in Payload/");
+            app = Some(p);
         }
     }
-    Err(anyhow!("No .app bundle found inside Payload/"))
+    app.context("No .app bundle found inside Payload/")
 }
 
 pub fn patch_app_bundle(
@@ -642,20 +593,18 @@ pub fn patch_app_bundle(
         for entry in fs::read_dir(&plugins_dir)? {
             let path = entry?.path();
             let p_info = path.join("Info.plist");
-            if p_info.exists() {
-                if let Ok(mut pv) = Value::from_file(&p_info) {
-                    if let Some(pd) = pv.as_dictionary_mut() {
-                        if let Some(old_pid) = get_str(pd, "CFBundleIdentifier") {
-                            let suffix = old_pid
-                                .strip_prefix(&orig_bundle_id)
-                                .unwrap_or(".extension");
-                            let new_pid = format!("{}{}", final_bundle_id, suffix);
-                            pd.insert("CFBundleIdentifier".into(), Value::String(new_pid));
-                            let _ = pv.to_file_binary(&p_info);
-                        }
-                    }
-                }
+            if !path.is_dir() || !path.extension().is_some_and(|ext| ext == "appex") {
+                continue;
             }
+            let mut plugin: Dictionary = Value::from_file(&p_info)?.into_dictionary()
+                .context("Invalid extension Info.plist")?;
+            let old = get_str(&plugin, "CFBundleIdentifier").context("Missing extension ID")?;
+            let suffix = old.strip_prefix(&orig_bundle_id).filter(|s| s.starts_with('.'))
+                .with_context(|| format!("Extension ID {old} is not prefixed by {orig_bundle_id}"))?;
+            let new_id = format!("{final_bundle_id}{suffix}");
+            ensure!(is_valid_bundle_id(&new_id), "Invalid extension ID: {new_id}");
+            plugin.insert("CFBundleIdentifier".into(), Value::String(new_id));
+            Value::Dictionary(plugin).to_file_binary(&p_info)?;
         }
     }
 
@@ -664,7 +613,7 @@ pub fn patch_app_bundle(
 
 pub fn is_valid_bundle_id(id: &str) -> bool {
     let parts: Vec<&str> = id.split('.').collect();
-    if parts.len() < 2 {
+    if parts.len() < 2 || id.len() > 255 {
         return false;
     }
     parts.iter().all(|seg| {
@@ -745,6 +694,7 @@ pub fn package_ipa(work_dir: &Path, out_ipa: &Path) -> Result<()> {
         let rel = path.strip_prefix(work_dir)?;
         let zip_name = rel.to_string_lossy().replace('\\', "/");
 
+        ensure!(!entry.file_type().is_symlink(), "Unsafe symbolic link: {}", path.display());
         if path.is_dir() {
             let dir_name = if zip_name.ends_with('/') {
                 zip_name
@@ -753,22 +703,13 @@ pub fn package_ipa(work_dir: &Path, out_ipa: &Path) -> Result<()> {
             };
             zip.add_directory(dir_name, options)?;
         } else {
-            let meta = fs::symlink_metadata(path)?;
             #[cfg(unix)]
-            if meta.file_type().is_symlink() {
-                if let Ok(target) = fs::read_link(path) {
-                    let link_opts = options.unix_permissions(0o120755);
-                    zip.start_file(zip_name, link_opts)?;
-                    zip.write_all(target.to_string_lossy().as_bytes())?;
-                    continue;
-                }
-            }
-            let mut file_opts = options;
-            #[cfg(unix)]
-            {
+            let file_opts = {
                 use std::os::unix::fs::PermissionsExt;
-                file_opts = file_opts.unix_permissions(meta.permissions().mode());
-            }
+                options.unix_permissions(entry.metadata()?.permissions().mode())
+            };
+            #[cfg(not(unix))]
+            let file_opts = options;
             zip.start_file(zip_name, file_opts)?;
             let mut f = File::open(path)?;
             std::io::copy(&mut f, &mut zip)?;

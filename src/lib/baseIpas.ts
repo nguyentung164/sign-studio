@@ -57,9 +57,11 @@ export function defaultAssets(assets: GithubAssetInfo[]): string[] {
     const current = packages.get(match[1]);
     if (!current || rank < current.rank) packages.set(match[1], { rank, url: asset.downloadUrl });
   }
-  if (packages.size > 0) return [...packages.values()].map((entry) => entry.url);
+  // A fix that loads inside app extensions. Without it, sideloaded notifications lose their content.
+  const fixes = assets.filter((asset) => asset.kind === "dylib" && /pluginsinject/i.test(asset.name)).map((asset) => asset.downloadUrl);
+  if (packages.size > 0) return [...packages.values()].map((entry) => entry.url).concat(fixes);
 
   const tweaks = assets.filter((asset) => asset.kind === "deb" || asset.kind === "dylib");
   const tweak = tweaks.find((asset) => /rootless/i.test(asset.name)) ?? tweaks[0];
-  return tweak ? [tweak.downloadUrl] : [];
+  return tweak ? [...new Set([tweak.downloadUrl, ...fixes])] : [];
 }

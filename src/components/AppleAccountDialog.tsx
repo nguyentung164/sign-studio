@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   CheckCircle2,
@@ -7,18 +8,19 @@ import {
   FileKey2,
   KeyRound,
   Loader2,
+  LogOut,
   Plus,
   RefreshCw,
   Shield,
-  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
-import { TonalCheckbox, TonalPasswordInput, TonalSelect } from "./FormControls";
+import { AppleIdSignIn } from "./AppleIdSignIn";
+import { TonalPasswordInput, TonalSelect } from "./FormControls";
 import { api, pickFiles } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import type {
-  AscCertificate,
+  AppleIdConfig,
   AscConfig,
   AscDevice,
   DeviceInfo,
@@ -30,9 +32,12 @@ interface AppleAccountDialogProps {
   certificates: VaultCertificate[];
   profiles: VaultProfile[];
   ascConfig: AscConfig | null;
+  appleId: AppleIdConfig | null;
+  sessionExpired: boolean;
+  onSessionRenewed: () => void;
   credentialMigrationPending: boolean;
   connectedDevices: DeviceInfo[];
-  onRefreshVault: () => Promise<void>;
+  onRefreshVault: () => Promise<unknown>;
   onNotify: (msg: string, type?: "success" | "error") => void;
   onClose: () => void;
   /** Messages: the page behind an open dialog is covered. */
@@ -43,6 +48,9 @@ export const AppleAccountDialog: React.FC<AppleAccountDialogProps> = ({
   certificates,
   profiles,
   ascConfig,
+  appleId,
+  sessionExpired,
+  onSessionRenewed,
   credentialMigrationPending,
   connectedDevices,
   onRefreshVault,
@@ -78,20 +86,45 @@ export const AppleAccountDialog: React.FC<AppleAccountDialogProps> = ({
     }
   }, [ascConfig]);
   const [ascDevices, setAscDevices] = useState<AscDevice[]>([]);
-  const [ascCerts, setAscCerts] = useState<AscCertificate[]>([]);
   const [loadingAsc, setLoadingAsc] = useState(false);
   const [editingKey, setEditingKey] = useState(false);
+  const [method, setMethod] = useState<"apple_id" | "key">("apple_id");
+  const [accountBusy, setAccountBusy] = useState(false);
+  const connected = !!(ascConfig || appleId);
 
-  // Push Profile creator form
-  const [newAppName, setNewAppName] = useState("ThreadsPulse");
-  const [newBundleId, setNewBundleId] = useState("com.nqt.threads");
-  const [newAppGroup, setNewAppGroup] = useState("group.com.nqt.threads");
-  const [selectedAscCertId, setSelectedAscCertId] = useState("");
-  const [selectedAscDeviceIds, setSelectedAscDeviceIds] = useState<string[]>([]);
-  const [enablePush, setEnablePush] = useState(true);
-  const [enableComm, setEnableComm] = useState(true);
-  const [enableTimeSensitive, setEnableTimeSensitive] = useState(true);
-  const [creatingProfile, setCreatingProfile] = useState(false);
+  const handleSignOut = async () => {
+    setAccountBusy(true);
+    try {
+      if (ascConfig && !await ask(t("apple_sign_out_key_confirm"), {
+        title: t("apple_sign_out"), kind: "warning", okLabel: t("apple_sign_out"), cancelLabel: t("cancel"),
+      })) return;
+      await api.appleSignOut();
+      setIssuerId("");
+      setKeyId("");
+      setP8Path("");
+      setAscDevices([]);
+      setEditingKey(false);
+      onSessionRenewed();
+      await onRefreshVault();
+      onNotify(t("apple_signed_out"));
+    } catch (e: unknown) {
+      onNotify(String(e), "error");
+    } finally {
+      setAccountBusy(false);
+    }
+  };
+
+  const handleSelectTeam = async (teamId: string) => {
+    setAccountBusy(true);
+    try {
+      await api.appleIdSelectTeam(teamId);
+      await onRefreshVault();
+    } catch (e: unknown) {
+      onNotify(String(e), "error");
+    } finally {
+      setAccountBusy(false);
+    }
+  };
 
   const openApplePage = (url: string) => {
     void openUrl(url).catch((e: unknown) => onNotify(String(e), "error"));
@@ -182,20 +215,13 @@ export const AppleAccountDialog: React.FC<AppleAccountDialogProps> = ({
         setP8Path(saved.privateKeyPath);
         setEditingKey(false);
       }
-      const [devs, certs] = await Promise.all([
-        api.ascListDevices(),
-        api.ascListCertificates(),
-      ]);
+      const devs = await api.ascListDevices();
       setAscDevices(devs);
-      setAscCerts(certs);
-      setSelectedAscDeviceIds(devs.filter((d) => d.status === "ENABLED").map((d) => d.id));
-      const dist = certs.find((c) => c.certificateType.includes("DISTRIBUTION")) ?? certs[0];
-      setSelectedAscCertId(dist?.id ?? "");
       await onRefreshVault();
       onNotify(
         lang === "vi"
-          ? `Đã đồng bộ Apple! Tìm thấy ${devs.length} thiết bị & ${certs.length} chứng chỉ.`
-          : `Connected to Apple! Found ${devs.length} devices & ${certs.length} certs.`,
+          ? `Đã đồng bộ Apple! Tìm thấy ${devs.length} thiết bị đã đăng ký.`
+          : `Connected to Apple! Found ${devs.length} registered devices.`,
         "success"
       );
     } catch (e: unknown) {
@@ -211,7 +237,6 @@ export const AppleAccountDialog: React.FC<AppleAccountDialogProps> = ({
       await api.ascRegisterDevice(dev.name, dev.udid);
       const devs = await api.ascListDevices();
       setAscDevices(devs);
-      setSelectedAscDeviceIds(devs.filter((d) => d.status === "ENABLED").map((d) => d.id));
       onNotify(
         lang === "vi"
           ? `Đã đăng ký ${dev.name} lên Apple Developer!`
@@ -222,42 +247,6 @@ export const AppleAccountDialog: React.FC<AppleAccountDialogProps> = ({
       onNotify(String(e), "error");
     } finally {
       setLoadingAsc(false);
-    }
-  };
-
-  const handleCreatePushProfile = async () => {
-    if (!newBundleId.trim() || !selectedAscCertId || selectedAscDeviceIds.length === 0) {
-      onNotify(
-        lang === "vi"
-          ? "Hãy đồng bộ Apple API, chọn chứng chỉ Distribution và ít nhất 1 thiết bị."
-          : "Sync Apple API first, pick a Distribution cert and at least 1 device.",
-        "error"
-      );
-      return;
-    }
-    setCreatingProfile(true);
-    try {
-      const prof = await api.ascCreatePushProfile({
-        appName: newAppName.trim() || newBundleId.trim(),
-        bundleId: newBundleId.trim(),
-        appGroupId: newAppGroup.trim(),
-        certificateId: selectedAscCertId,
-        deviceIds: selectedAscDeviceIds,
-        enablePush,
-        enableCommunication: enableComm,
-        enableTimeSensitive,
-      });
-      await onRefreshVault();
-      onNotify(
-        lang === "vi"
-          ? `Đã tạo & nhập Push Profile "${prof.name}"!`
-          : `Created & imported Push Profile "${prof.name}"!`,
-        "success"
-      );
-    } catch (e: unknown) {
-      onNotify(String(e), "error");
-    } finally {
-      setCreatingProfile(false);
     }
   };
 
@@ -278,9 +267,9 @@ export const AppleAccountDialog: React.FC<AppleAccountDialogProps> = ({
                   <Cloud className="w-4 h-4 text-indigo-400" />
                   {t("asc_title")}
                 </h2>
-                {ascConfig && (
+                {connected && (
                   <span className="text-emerald-300 text-[11px] font-semibold flex items-center gap-1">
-                    <CheckCircle2 className="w-3.5 h-3.5" /> {t("asc_configured")} · {ascConfig.keyId}
+                    <CheckCircle2 className="w-3.5 h-3.5" /> {t("asc_configured")} · {appleId?.email ?? ascConfig?.keyId}
                   </span>
                 )}
               </div>
@@ -293,6 +282,17 @@ export const AppleAccountDialog: React.FC<AppleAccountDialogProps> = ({
                   className="px-2.5 py-1 rounded-lg bg-[#202534] hover:bg-[#272d40] text-[11px] font-semibold text-slate-200 cursor-pointer"
                 >
                   {t(editingKey ? "cancel" : "asc_change_key")}
+                </button>
+              )}
+              {connected && (
+                <button
+                  type="button"
+                  disabled={accountBusy || loadingAsc}
+                  onClick={() => void handleSignOut()}
+                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#202534] hover:bg-rose-500/25 text-[11px] font-semibold text-slate-200 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <LogOut className="size-3.5" aria-hidden="true" />
+                  {t("apple_sign_out")}
                 </button>
               )}
                 <button
@@ -316,9 +316,53 @@ export const AppleAccountDialog: React.FC<AppleAccountDialogProps> = ({
           )}
           {/* APPLE DEVELOPER CONNECTION */}
           <div className="p-3 rounded-xl bg-gradient-to-br from-[#191d30] to-[#161a26] space-y-2.5">
-            <p className="text-[11px] text-slate-400">{t("asc_desc")}</p>
+            {!connected && (
+              <div className="inline-flex gap-0.5 rounded-lg bg-[#0b0d12]/60 p-0.5">
+                {(["apple_id", "key"] as const).map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    aria-pressed={method === option}
+                    onClick={() => setMethod(option)}
+                    className={`rounded-md px-3 py-1.5 text-[11px] font-semibold cursor-pointer ${
+                      method === option ? "bg-indigo-500/28 text-indigo-100" : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {t(option === "apple_id" ? "apple_id_method" : "apple_key_method")}
+                  </button>
+                ))}
+              </div>
+            )}
+            {((!connected && method === "apple_id") || (appleId && sessionExpired)) && (
+              <>
+                {sessionExpired && <p className="text-xs text-amber-200">{t("apple_id_expired")}</p>}
+                <AppleIdSignIn
+                  initialEmail={appleId?.email ?? ""}
+                  onSignedIn={async () => {
+                    onSessionRenewed();
+                    await onRefreshVault();
+                    onNotify(t("apple_signed_in"));
+                  }}
+                />
+              </>
+            )}
+            {appleId && !sessionExpired && <p className="text-[11px] text-slate-400">{t("apple_id_connected_desc")}</p>}
+            {appleId && appleId.teams.length > 1 && (
+              <div className="flex items-center gap-3 text-[11px] text-slate-400">
+                {t("apple_id_team")}
+                <TonalSelect
+                  compact
+                  className="w-72"
+                  disabled={accountBusy}
+                  value={appleId.teamId}
+                  onChange={(teamId) => void handleSelectTeam(teamId)}
+                  options={appleId.teams.map(({ id, name }) => ({ value: id, label: name, sublabel: id }))}
+                />
+              </div>
+            )}
+            {(ascConfig || (!connected && method === "key")) && <p className="text-[11px] text-slate-400">{t("asc_desc")}</p>}
 
-            {(!ascConfig || editingKey) && (
+            {((!connected && method === "key") || (ascConfig && editingKey)) && (
               <>
                 <p className="text-[11px] leading-relaxed text-slate-300">
                   {t("asc_setup_hint")}{" "}
@@ -382,13 +426,7 @@ export const AppleAccountDialog: React.FC<AppleAccountDialogProps> = ({
               </>
             )}
 
-            {ascConfig && !editingKey && (
-              <details onToggle={(event) => { if (event.currentTarget.open && ascCerts.length === 0 && !loadingAsc) void handleSaveAndSyncAsc(); }}>
-                <summary className="w-fit cursor-pointer text-[11px] font-semibold text-slate-400 hover:text-white">{t("asc_manual")}</summary>
-                {loadingAsc && <Loader2 className="mt-2 w-4 h-4 animate-spin text-indigo-300" />}
-                {ascCerts.length > 0 && <div className="pt-3 space-y-2.5">
-            {/* Unregistered connected devices quick-add */}
-            {ascDevices.length > 0 &&
+            {ascConfig && !editingKey && ascDevices.length > 0 &&
               connectedDevices.some(
                 (cd) => !ascDevices.some((ad) => ad.udid.toLowerCase() === cd.udid.toLowerCase())
               ) && (
@@ -403,8 +441,9 @@ export const AppleAccountDialog: React.FC<AppleAccountDialogProps> = ({
                       .map((cd) => (
                         <button
                           key={cd.udid}
+                          disabled={loadingAsc}
                           onClick={() => handleRegisterConnectedDevice(cd)}
-                          className="px-2.5 py-1 rounded-lg bg-amber-500/22 hover:bg-amber-500/32 text-amber-100 text-xs font-semibold cursor-pointer"
+                          className="px-2.5 py-1 rounded-lg bg-amber-500/22 hover:bg-amber-500/32 text-amber-100 text-xs font-semibold cursor-pointer disabled:opacity-50"
                         >
                           + {t("asc_register")} {cd.name}
                         </button>
@@ -412,114 +451,14 @@ export const AppleAccountDialog: React.FC<AppleAccountDialogProps> = ({
                   </div>
                 </div>
               )}
-
-                <div className="grid grid-cols-4 gap-3">
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">
-                      {t("asc_app_label")}
-                    </label>
-                    <input
-                      type="text"
-                      value={newAppName}
-                      onChange={(e) => setNewAppName(e.target.value)}
-                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b0d12]/70 text-xs text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">
-                      {t("asc_bundle_id")}
-                    </label>
-                    <input
-                      type="text"
-                      value={newBundleId}
-                      onChange={(e) => {
-                        setNewBundleId(e.target.value);
-                        setNewAppGroup(`group.${e.target.value}`);
-                      }}
-                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b0d12]/70 text-xs text-white font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">
-                      {t("asc_app_group")}
-                    </label>
-                    <input
-                      type="text"
-                      value={newAppGroup}
-                      onChange={(e) => setNewAppGroup(e.target.value)}
-                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b0d12]/70 text-xs text-white font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/45"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">
-                      {t("asc_cert")}
-                    </label>
-                    <TonalSelect
-                      value={selectedAscCertId}
-                      onChange={setSelectedAscCertId}
-                      align="right"
-                      triggerClassName="bg-[#0b0d12]/70 hover:bg-[#202534]"
-                      options={ascCerts.map((c) => ({
-                        value: c.id,
-                        label: c.displayName || c.name,
-                        badge: c.certificateType.includes("DISTRIBUTION") ? "Dist" : "Dev",
-                        badgeTone: c.certificateType.includes("DISTRIBUTION")
-                          ? "emerald"
-                          : "amber",
-                      }))}
-                    />
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-between flex-wrap gap-3">
-                  <div className="flex items-center gap-4 text-xs text-slate-200 flex-wrap">
-                    <TonalCheckbox
-                      checked={enablePush}
-                      onChange={setEnablePush}
-                      label="Push Notifications"
-                      tone="emerald"
-                    />
-                    <TonalCheckbox
-                      checked={enableComm}
-                      onChange={setEnableComm}
-                      label={`Communication (${t("badge_photos")})`}
-                      tone="emerald"
-                    />
-                    <TonalCheckbox
-                      checked={enableTimeSensitive}
-                      onChange={setEnableTimeSensitive}
-                      label="Time-Sensitive"
-                      tone="emerald"
-                    />
-                    <span className="text-[11px] text-slate-400">
-                      ({selectedAscDeviceIds.length} {t("asc_selected_devs")})
-                    </span>
-                  </div>
-
-                  <button
-                    onClick={handleCreatePushProfile}
-                    disabled={creatingProfile}
-                    className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-emerald-500 to-sky-500 hover:brightness-110 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    {creatingProfile ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Sparkles className="w-3.5 h-3.5" />
-                    )}
-                    {t("asc_generate")}
-                  </button>
-                </div>
-                </div>}
-              </details>
-            )}
           </div>
 
           {/* Managed automatically once Apple is connected, so folded away by default */}
-          <details open={!ascConfig} className="space-y-2.5">
-            <summary className={ascConfig ? "w-fit cursor-pointer px-3 py-1 text-[11px] font-semibold text-slate-400 hover:text-white" : "hidden"}>
+          <details open={!connected && method === "key"} className="space-y-2.5">
+            <summary className="w-fit cursor-pointer px-3 py-1 text-[11px] font-semibold text-slate-400 hover:text-white">
               {t("vault_stored")} ({certificates.length} · {profiles.length})
             </summary>
-            {ascConfig && <p className="px-3 text-[11px] text-slate-400">{t("vault_stored_hint")}</p>}
+            {connected && <p className="px-3 text-[11px] text-slate-400">{t("vault_stored_hint")}</p>}
           {/* SECTION 1: SIGNING CERTIFICATES TABLE */}
           <div className="rounded-xl bg-[#181c27] p-3 space-y-2">
             <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -673,8 +612,8 @@ export const AppleAccountDialog: React.FC<AppleAccountDialogProps> = ({
 
             {profiles.length === 0 ? (
               <div className="px-3 py-2.5 rounded-xl bg-[#11141c] text-xs text-slate-400 flex items-center justify-between gap-3 flex-wrap">
-                <p>{t(ascConfig ? "no_profiles_auto" : "no_profiles")}</p>
-                {!ascConfig && <button
+                <p>{t(connected ? "no_profiles_auto" : "no_profiles")}</p>
+                {!connected && <button
                   type="button"
                   onClick={() => openApplePage("https://developer.apple.com/account/resources/profiles/list")}
                   className="inline-flex items-center gap-1.5 text-sky-300 hover:text-sky-200 font-semibold cursor-pointer"

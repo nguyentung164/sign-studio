@@ -1,22 +1,20 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
-  AltStoreApp,
-  AltStoreSource,
   AppDatabase,
+  AppleIdAnswer,
+  AppleIdConfig,
+  AppleQuota,
+  DeviceSync,
   AppPreset,
-  AscCertificate,
   AscConfig,
   AscDevice,
   BatchJobRequest,
   BatchJobResult,
-  CreatePushProfileRequest,
   DeviceInfo,
   DeviceScan,
   GithubLocalBuildRequest,
   GithubReleaseInfo,
-  GithubWorkflowRunInfo,
-  GithubWorkflowTriggerRequest,
   InstalledAppInfo,
   InstallGuidance,
   IpaInfo,
@@ -54,12 +52,25 @@ export const api = {
 
   preflightJob: (ipa: IpaInfo, options: SigningOptions, deviceUdids: string[]) =>
     invoke<PreflightIssue[]>("preflight_job", { ipa, options, deviceUdids }),
+  validateInputs: (ipa: IpaInfo, options: SigningOptions, deviceUdids: string[]) =>
+    invoke<string>("validate_inputs", { ipa, options, deviceUdids }),
+  checkAppleBatch: (requests: PrepareAppleSigningRequest[]) =>
+    invoke<string[]>("check_apple_batch", { requests }),
+  appleQuota: () => invoke<AppleQuota>("apple_quota"),
+  syncHistory: (udid: string) => invoke<DeviceSync>("sync_history", { udid }),
+  invalidateRetry: (jobId: string) => invoke<void>("invalidate_retry", { jobId }),
   installGuidance: (ipa: IpaInfo, options: SigningOptions, deviceUdids: string[], suggestPair: boolean) =>
     invoke<InstallGuidance>("install_guidance", { ipa, options, deviceUdids, suggestPair }),
   runBatchJobs: (jobs: BatchJobRequest[]) => invoke<BatchJobResult[]>("run_batch_jobs", { jobs }),
   retryInstallation: (jobId: string, deviceUdids: string[], replace: boolean) =>
     invoke<BatchJobResult>("retry_installation", { jobId, deviceUdids, replace }),
 
+  appleIdLogin: (email: string, password: string, remember: boolean) =>
+    invoke<AppleIdConfig>("apple_id_login", { email, password, remember }),
+  appleIdAnswer: (id: string, answer: AppleIdAnswer) => invoke<void>("apple_id_answer", { id, answer }),
+  appleIdCancel: () => invoke<void>("apple_id_cancel"),
+  appleIdSelectTeam: (teamId: string) => invoke<void>("apple_id_select_team", { teamId }),
+  appleSignOut: () => invoke<void>("apple_sign_out"),
   saveAscConfig: (issuerId: string, keyId: string, privateKeyPath: string, teamId?: string) =>
     invoke<AscConfig>("save_asc_config", {
       issuerId,
@@ -70,32 +81,15 @@ export const api = {
   ascListDevices: () => invoke<AscDevice[]>("asc_list_devices"),
   ascRegisterDevice: (name: string, udid: string) =>
     invoke<AscDevice>("asc_register_device", { name, udid }),
-  ascListCertificates: () => invoke<AscCertificate[]>("asc_list_certificates"),
-  ascCreatePushProfile: (request: CreatePushProfileRequest) =>
-    invoke<VaultProfile>("asc_create_push_profile", { request }),
   ascPrepareSigning: (request: PrepareAppleSigningRequest) =>
     invoke<{ certificate: VaultCertificate; profile: VaultProfile }>("asc_prepare_signing", { request }),
 
-  saveGithubToken: (token: string | null) => invoke<void>("save_github_token", { token }),
   setAutoCleanup: (enabled: boolean) => invoke<void>("set_auto_cleanup", { enabled }),
   clearCacheDirs: () => invoke<number>("clear_cache_dirs"),
   githubFetchRelease: (repoOrUrl: string) =>
     invoke<GithubReleaseInfo>("github_fetch_release", { repoOrUrl }),
   githubBuildIpaLocal: (request: GithubLocalBuildRequest) =>
     invoke<string>("github_build_ipa_local", { request }),
-  githubTriggerWorkflow: (request: GithubWorkflowTriggerRequest) =>
-    invoke<void>("github_trigger_workflow", { request }),
-  githubListWorkflowRuns: (repoOrUrl: string, githubToken: string) =>
-    invoke<GithubWorkflowRunInfo[]>("github_list_workflow_runs", { repoOrUrl, githubToken }),
-  githubDownloadWorkflowIpa: (repoOrUrl: string, runId: number, githubToken: string) =>
-    invoke<string>("github_download_workflow_ipa", { repoOrUrl, runId, githubToken }),
-
-  addAltstoreSource: (url: string) =>
-    invoke<[AltStoreSource, AltStoreApp[]]>("add_altstore_source", { url }),
-  fetchAltstoreApps: (url: string) => invoke<AltStoreApp[]>("fetch_altstore_apps", { url }),
-  removeAltstoreSource: (id: string) => invoke<void>("remove_altstore_source", { id }),
-  downloadRemoteIpa: (url: string, fileName?: string) =>
-    invoke<string>("download_remote_ipa", { url, fileName: fileName ?? null }),
 };
 
 export async function pickFiles(options: {
@@ -112,6 +106,10 @@ export async function pickFiles(options: {
   });
   if (!result) return [];
   return Array.isArray(result) ? result : [result];
+}
+
+export function ipaFileName(path: string): string {
+  return path.split(/[\\/]/).pop() || path;
 }
 
 export function formatBytes(bytes: number): string {

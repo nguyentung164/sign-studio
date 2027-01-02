@@ -79,6 +79,7 @@ mod tests {
         let path = temp.path().join("temporary.ipa");
         std::fs::write(&path, b"signed fixture").unwrap();
         let mut lease = RetryInstall {
+            receipt: None,
             token: uuid::Uuid::new_v4(),
             path: path.clone(),
             bundle_id: "com.example.test".into(),
@@ -130,6 +131,7 @@ pub struct JobResult {
 }
 
 pub struct RetryInstall {
+    pub receipt: Option<crate::history::Receipt>,
     pub token: uuid::Uuid,
     pub path: PathBuf,
     pub bundle_id: String,

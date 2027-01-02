@@ -8,9 +8,9 @@ import {
   Loader2,
   RefreshCw,
   ShieldCheck,
-  Sparkles,
   X,
 } from "lucide-react";
+import appLogo from "../assets/logo.png";
 import { formatBytes } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { RELEASES_URL, type AppUpdaterState } from "../lib/updater";
@@ -107,9 +107,13 @@ export function AppUpdateDialog({ updater, isRunning, queuedCount, onClose }: Ap
             <X className="size-4" aria-hidden="true" />
           </button>
           <div className="flex items-start gap-3.5 pr-8">
-            <div className="grid size-11 shrink-0 place-items-center rounded-[14px] bg-gradient-to-br from-[#7c6cff] to-[#328ac8] text-white shadow-lg shadow-indigo-950/45">
-              <Sparkles className="size-5" aria-hidden="true" />
-            </div>
+            <img
+              src={appLogo}
+              alt=""
+              aria-hidden="true"
+              draggable={false}
+              className="size-11 shrink-0 rounded-[12px] shadow-lg shadow-indigo-950/45"
+            />
             <div className="min-w-0">
               <h2 id="app-update-title" className="text-[17px] leading-tight font-semibold tracking-tight text-white">
                 {phase === "available" && !error ? t("update_available") : t("update_title")}

@@ -1,17 +1,15 @@
 use crate::injector;
 use crate::ipa;
 use crate::models::{
-    AltStoreApp, AltStoreSource, GithubAssetInfo, GithubLocalBuildRequest, GithubReleaseInfo,
-    GithubWorkflowRunInfo, GithubWorkflowTriggerRequest, TweakItem,
+    GithubAssetInfo, GithubLocalBuildRequest, GithubReleaseInfo, TweakItem,
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::Value;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use zip::ZipArchive;
 
 fn http_client(github_token: Option<&str>) -> Result<Client> {
     let mut headers = reqwest::header::HeaderMap::new();
@@ -168,6 +166,44 @@ pub async fn fetch_github_release(
     })
 }
 
+// Publish only complete, validated downloads/builds. Never replace a previously
+// installed IPA or the user's chosen input when filenames collide.
+fn publish_file(staging: tempfile::NamedTempFile, preferred: &Path) -> Result<PathBuf> {
+    let name = preferred.file_name().and_then(|n| n.to_str()).context("Invalid output name")?;
+    ipa::validate_component(name)?;
+    if name.to_ascii_lowercase().ends_with(".ipa") {
+        ipa::inspect_ipa(staging.path())?;
+    }
+    match staging.persist_noclobber(preferred) {
+        Ok(_) => Ok(preferred.to_owned()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let unique = preferred.with_file_name(format!("{}_{}", uuid::Uuid::new_v4(), name));
+            error.file.persist_noclobber(&unique).map_err(|e| e.error)?;
+            Ok(unique)
+        }
+        Err(error) => Err(error.error.into()),
+    }
+}
+
+#[test]
+fn incomplete_or_duplicate_downloads_cannot_replace_an_existing_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let original = dir.path().join("download.ipa");
+    fs::write(&original, b"original")?;
+    let mut invalid = tempfile::NamedTempFile::new_in(dir.path())?;
+    invalid.write_all(b"<html></html>")?;
+    assert!(publish_file(invalid, &original).is_err());
+    assert_eq!(fs::read(original)?, b"original");
+    let asset = dir.path().join("tweak.zip");
+    fs::write(&asset, b"old")?;
+    let mut complete = tempfile::NamedTempFile::new_in(dir.path())?;
+    complete.write_all(b"new")?;
+    let saved = publish_file(complete, &asset)?;
+    assert_eq!(fs::read(&asset)?, b"old");
+    assert_eq!(fs::read(saved)?, b"new");
+    Ok(())
+}
+
 pub async fn download_file(
     url: &str,
     dest_dir: &Path,
@@ -177,12 +213,20 @@ pub async fn download_file(
 ) -> Result<PathBuf> {
     fs::create_dir_all(dest_dir)?;
     let normalized_url = normalize_download_url(url);
-    let client = http_client(github_token)?;
-    log(&format!("Downloading {}...", normalized_url));
-
-    let resp = client.get(&normalized_url).send().await?;
-    if !resp.status().is_success() {
-        return Err(anyhow!("Download failed ({}): {}", resp.status(), normalized_url));
+    let url = reqwest::Url::parse(&normalized_url)?;
+    let token = github_token.filter(|_| url.scheme() == "https"
+        && matches!(url.host_str(), Some("github.com" | "api.github.com")));
+    let client = http_client(token)?;
+    log(&format!("Downloading from {}...", url.host_str().unwrap_or_default()));
+    let resp = client.get(url).send().await.map_err(reqwest::Error::without_url)?;
+    ensure!(resp.status().is_success(), "Download failed ({})", resp.status());
+    let media = resp.headers().get(reqwest::header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok()).unwrap_or_default().to_ascii_lowercase();
+    ensure!(!media.starts_with("text/html"), "Link returned an HTML page. Choose a direct download link.");
+    let expected = resp.content_length();
+    if let Some(size) = expected {
+        ensure!(size <= ipa::MAX_IPA_BYTES, "Download exceeds the size limit");
+        ipa::check_space(dest_dir, size)?;
     }
 
     let raw_name = preferred_name
@@ -199,15 +243,19 @@ pub async fn download_file(
     let safe_name = sanitize_filename(&raw_name, "download.bin");
 
     let out_path = dest_dir.join(safe_name);
-    let mut file = File::create(&out_path)?;
+    let mut file = tempfile::NamedTempFile::new_in(dest_dir)?;
     let mut stream = resp.bytes_stream();
     let mut total = 0u64;
 
     while let Some(chunk) = stream.next().await {
-        let data = chunk?;
-        file.write_all(&data)?;
+        let data = chunk.map_err(reqwest::Error::without_url)?;
         total += data.len() as u64;
+        ensure!(total <= ipa::MAX_IPA_BYTES, "Download exceeds the size limit");
+        file.write_all(&data)?;
     }
+    ensure!(total > 0 && expected.is_none_or(|n| total == n), "Empty or incomplete download");
+    file.flush()?;
+    let out_path = publish_file(file, &out_path)?;
 
     log(&format!(
         "Downloaded {:.2} MB -> {:?}",
@@ -285,6 +333,7 @@ pub async fn build_ipa_locally_from_github(
         ));
     };
 
+    ensure!(!ipa::inspect_ipa(&base_ipa)?.is_encrypted, "Encrypted base IPA. Select an unencrypted build.");
     // 2. Download selected GitHub tweak assets
     let mut tweaks: Vec<TweakItem> = Vec::new();
     for url in &req.asset_urls {
@@ -307,6 +356,7 @@ pub async fn build_ipa_locally_from_github(
             path: downloaded.to_string_lossy().to_string(),
             name: fname,
             kind,
+            into_extensions: None,
         });
     }
 
@@ -363,253 +413,10 @@ pub async fn build_ipa_locally_from_github(
 
     let out_ipa = builds_dir.join(out_name);
     log(&format!("Packaging patched IPA -> {:?}...", out_ipa));
-    ipa::package_ipa(&work_dir, &out_ipa)?;
+    fs::create_dir_all(builds_dir)?;
+    let stage = tempfile::NamedTempFile::new_in(builds_dir)?;
+    ipa::package_ipa(&work_dir, stage.path())?;
+    let out_ipa = publish_file(stage, &out_ipa)?;
     log("Local GitHub IPA build completed!");
     Ok(out_ipa)
-}
-
-/// Triggers a remote GitHub Actions `workflow_dispatch` build (for source-only repos).
-pub async fn trigger_github_workflow(req: &GithubWorkflowTriggerRequest) -> Result<()> {
-    let (repo, _) = parse_github_input(&req.repo)?;
-    let client = http_client(Some(&req.github_token))?;
-    let url = format!(
-        "https://api.github.com/repos/{}/actions/workflows/{}/dispatches",
-        repo, req.workflow_file
-    );
-    let body = serde_json::json!({
-        "ref": req.git_ref,
-        "inputs": req.inputs,
-    });
-    let resp = client.post(&url).json(&body).send().await?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("Workflow dispatch failed ({}): {}", status, text));
-    }
-    Ok(())
-}
-
-pub async fn list_github_workflow_runs(
-    repo_or_url: &str,
-    github_token: &str,
-) -> Result<Vec<GithubWorkflowRunInfo>> {
-    let (repo, _) = parse_github_input(repo_or_url)?;
-    let client = http_client(Some(github_token))?;
-    let url = format!(
-        "https://api.github.com/repos/{}/actions/runs?per_page=10",
-        repo
-    );
-    let resp = client.get(&url).send().await?;
-    if !resp.status().is_success() {
-        return Err(anyhow!(
-            "Failed listing workflow runs ({}): {}",
-            resp.status(),
-            resp.text().await.unwrap_or_default()
-        ));
-    }
-    let val: Value = resp.json().await?;
-    let mut out = Vec::new();
-    if let Some(runs) = val.get("workflow_runs").and_then(|v| v.as_array()) {
-        for r in runs {
-            out.push(GithubWorkflowRunInfo {
-                id: r.get("id").and_then(|v| v.as_u64()).unwrap_or(0),
-                name: r
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Workflow")
-                    .to_string(),
-                status: r
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown")
-                    .to_string(),
-                conclusion: r
-                    .get("conclusion")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
-                html_url: r
-                    .get("html_url")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                created_at: r
-                    .get("created_at")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-            });
-        }
-    }
-    Ok(out)
-}
-
-pub async fn download_workflow_ipa_artifact(
-    repo_or_url: &str,
-    run_id: u64,
-    github_token: &str,
-    builds_dir: &Path,
-    log: &(dyn Fn(&str) + Send + Sync),
-) -> Result<PathBuf> {
-    let (repo, _) = parse_github_input(repo_or_url)?;
-    let client = http_client(Some(github_token))?;
-    let url = format!(
-        "https://api.github.com/repos/{}/actions/runs/{}/artifacts",
-        repo, run_id
-    );
-    let resp = client.get(&url).send().await?;
-    let val: Value = resp.json().await?;
-    let artifacts = val
-        .get("artifacts")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| anyhow!("No artifacts found for workflow run {}", run_id))?;
-
-    if artifacts.is_empty() {
-        return Err(anyhow!("Workflow run {} has no uploaded artifacts yet", run_id));
-    }
-
-    // Prefer artifacts whose name hints at an IPA / sideload build
-    let mut ordered: Vec<&Value> = artifacts.iter().collect();
-    ordered.sort_by_key(|a| {
-        let name = a
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_lowercase();
-        if name.contains("ipa") || name.contains("sideload") {
-            0
-        } else {
-            1
-        }
-    });
-
-    let tmp = tempfile::tempdir()?;
-    for (idx, artifact) in ordered.into_iter().enumerate() {
-        let Some(dl_url) = artifact.get("archive_download_url").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let zip_path = download_file(
-            dl_url,
-            tmp.path(),
-            Some(&format!("artifact_{}.zip", idx)),
-            Some(github_token),
-            log,
-        )
-        .await?;
-
-        let f = File::open(&zip_path)?;
-        let mut archive = ZipArchive::new(f)?;
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
-            if entry.name().to_lowercase().ends_with(".ipa") {
-                let raw_fname = Path::new(entry.name())
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| format!("workflow_{}.ipa", run_id));
-                let fname = sanitize_filename(&raw_fname, &format!("workflow_{}.ipa", run_id));
-                fs::create_dir_all(builds_dir)?;
-                let out = builds_dir.join(fname);
-                let mut out_f = File::create(&out)?;
-                std::io::copy(&mut entry, &mut out_f)?;
-                log(&format!("Extracted IPA artifact -> {:?}", out));
-                return Ok(out);
-            }
-        }
-    }
-    Err(anyhow!("No .ipa file found inside workflow artifact archive(s)"))
-}
-
-/// Fetches an AltStore / Feather JSON repository feed.
-pub async fn fetch_altstore_source(url: &str) -> Result<(AltStoreSource, Vec<AltStoreApp>)> {
-    let client = http_client(None)?;
-    let resp = client
-        .get(url.trim())
-        .send()
-        .await
-        .with_context(|| format!("Failed fetching source: {}", url))?;
-    if !resp.status().is_success() {
-        return Err(anyhow!("Source returned HTTP {}", resp.status()));
-    }
-    let val: Value = resp.json().await?;
-    let source_name = val
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("AltStore Repo")
-        .to_string();
-
-    let mut apps = Vec::new();
-    if let Some(arr) = val.get("apps").and_then(|v| v.as_array()) {
-        for a in arr {
-            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-            let bundle_id = a
-                .get("bundleIdentifier")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let developer_name = a
-                .get("developerName")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let subtitle = a
-                .get("subtitle")
-                .or_else(|| a.get("localizedDescription"))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let icon_url = a
-                .get("iconURL")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-
-            // Support both top-level downloadURL and AltStore v2 `versions[0]`
-            let latest_ver = a.get("versions").and_then(|v| v.as_array()).and_then(|v| v.first());
-            let version = a
-                .get("version")
-                .or_else(|| latest_ver.and_then(|lv| lv.get("version")))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let version_date = a
-                .get("versionDate")
-                .or_else(|| latest_ver.and_then(|lv| lv.get("date")))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let download_url = a
-                .get("downloadURL")
-                .or_else(|| latest_ver.and_then(|lv| lv.get("downloadURL")))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let size = a
-                .get("size")
-                .or_else(|| latest_ver.and_then(|lv| lv.get("size")))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-
-            if !download_url.is_empty() {
-                apps.push(AltStoreApp {
-                    name,
-                    bundle_identifier: bundle_id,
-                    developer_name,
-                    version,
-                    version_date,
-                    subtitle,
-                    icon_url,
-                    download_url,
-                    size,
-                    source_name: source_name.clone(),
-                });
-            }
-        }
-    }
-
-    let source = AltStoreSource {
-        id: uuid::Uuid::new_v4().to_string(),
-        name: source_name,
-        url: url.trim().to_string(),
-        app_count: apps.len(),
-    };
-    Ok((source, apps))
 }

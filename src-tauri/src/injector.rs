@@ -1,5 +1,6 @@
 use crate::models::{HookFramework, TweakItem};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
+use std::collections::HashSet;
 use flate2::read::GzDecoder;
 use goblin::mach::{constants::cputype::CPU_TYPE_ARM64, header::MH_DYLIB};
 use plist::Value;
@@ -11,6 +12,7 @@ use walkdir::WalkDir;
 use xz2::read::XzDecoder;
 use zip::ZipArchive;
 
+const MAX_TWEAK_BYTES: u64 = 512 * 1024 * 1024;
 const MH_MAGIC_64: u32 = 0xfeed_facf;
 const FAT_MAGIC: u32 = 0xcafe_babe;
 const FAT_CIGAM: u32 = 0xbeba_feca;
@@ -52,6 +54,100 @@ pub fn inject_tweaks(
     include_extensions: bool,
     log: &dyn Fn(&str),
 ) -> Result<InjectionResult> {
+    let (result, loads) = stage_tweaks(
+        app_dir, tweaks, hook_framework, sideload_spoofer, frameworks_cache_dir,
+        include_extensions, log, None,
+    )?;
+    if !loads.is_empty() {
+        let main_exec_path = find_main_executable(app_dir)?;
+        let mut data = fs::read(&main_exec_path)?;
+        apply_loads(&mut data, &loads)?;
+        fs::write(&main_exec_path, data)?;
+        for load in &loads {
+            log(&format!("Injected LC_LOAD_DYLIB -> {load}"));
+        }
+    }
+    let shared: Vec<String> = tweaks.iter()
+        .filter(|tweak| tweak.loads_in_extensions() && tweak.path.to_ascii_lowercase().ends_with(".dylib"))
+        .filter_map(|tweak| Some(format!("@rpath/{}", Path::new(&tweak.path).file_name()?.to_string_lossy())))
+        .collect();
+    if !shared.is_empty() {
+        inject_into_extensions(app_dir, &shared, log)?;
+    }
+    Ok(result)
+}
+
+/// Extensions run as separate processes, so a fix loaded by the app alone does not reach them.
+fn inject_into_extensions(app_dir: &Path, loads: &[String], log: &dyn Fn(&str)) -> Result<()> {
+    let plugins = app_dir.join("PlugIns");
+    if !plugins.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&plugins)? {
+        let path = entry?.path();
+        if !path.is_dir() || path.extension().is_none_or(|ext| ext != "appex") {
+            continue;
+        }
+        let binary = find_main_executable(&path)?;
+        let mut data = fs::read(&binary)?;
+        for (offset, size) in find_macho_slices(&data)? {
+            let slice = &mut data[offset..offset + size];
+            insert_load_command_64(slice, LC_RPATH, "@executable_path/../../Frameworks", false)?;
+            for load in loads {
+                insert_load_command_64(slice, LC_LOAD_DYLIB, load, true)
+                    .with_context(|| format!("Failed injecting {load} into {}", path.display()))?;
+            }
+        }
+        fs::write(&binary, data)?;
+        log(&format!("Injected {} into {}", loads.join(", "), path.file_name().unwrap_or_default().to_string_lossy()));
+    }
+    Ok(())
+}
+
+fn apply_loads(data: &mut [u8], loads: &[String]) -> Result<()> {
+    for (offset, size) in find_macho_slices(data)? {
+        let slice = &mut data[offset..offset + size];
+        insert_load_command_64(slice, LC_RPATH, "@executable_path/Frameworks", false)?;
+        for path in loads {
+            insert_load_command_64(slice, LC_LOAD_DYLIB, path, true)
+                .with_context(|| format!("Failed injecting {path}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Stage only the selected tweaks, not the whole IPA, before reserving Apple
+/// resources. Resolve dependencies against both the staging area and IPA.
+pub(crate) fn validate_tweaks(
+    options: &crate::models::SigningOptions,
+    ipa_files: &HashSet<&str>,
+    cache: &Path,
+    executable: &mut [u8],
+) -> Result<()> {
+    let staging = tempfile::tempdir()?;
+    let (result, loads) = stage_tweaks(
+        staging.path(), &options.tweaks, &options.hook_framework, options.sideload_spoofer,
+        cache, options.keep_all_plugins, &|_| {}, Some(ipa_files),
+    )?;
+    ensure!(result.copied_extensions.is_empty(),
+        "Build the IPA with these extensions before provisioning: {}", result.copied_extensions.join(", "));
+    ensure!(result.missing_libraries.is_empty(),
+        "Missing tweak dependencies: {}", result.missing_libraries.join(", "));
+    if !loads.is_empty() { apply_loads(executable, &loads)?; }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_tweaks(
+    app_dir: &Path,
+    tweaks: &[TweakItem],
+    hook_framework: &HookFramework,
+    sideload_spoofer: bool,
+    frameworks_cache_dir: &Path,
+    include_extensions: bool,
+    log: &dyn Fn(&str),
+    ipa_files: Option<&HashSet<&str>>,
+) -> Result<(InjectionResult, Vec<String>)> {
     let mut result = InjectionResult {
         injected_dylibs: Vec::new(),
         copied_bundles: Vec::new(),
@@ -60,13 +156,12 @@ pub fn inject_tweaks(
     };
 
     if tweaks.is_empty() && !sideload_spoofer {
-        return Ok(result);
+        return Ok((result, Vec::new()));
     }
 
     let frameworks_dir = app_dir.join("Frameworks");
     fs::create_dir_all(&frameworks_dir)?;
 
-    let main_exec_path = find_main_executable(app_dir)?;
     let mut dylibs_to_load: Vec<String> = Vec::new();
     let mut needs_substrate = false;
 
@@ -75,6 +170,10 @@ pub fn inject_tweaks(
     // 1. Extract and collect tweak payloads
     for (idx, tweak) in tweaks.iter().enumerate() {
         let src = Path::new(&tweak.path);
+        ensure!(!src.is_symlink(), "Symbolic links are not supported: {}", tweak.name);
+        if src.is_file() {
+            ensure!(src.metadata()?.len() <= MAX_TWEAK_BYTES, "Tweak is too large: {}", tweak.name);
+        }
         if !src.exists() {
             return Err(anyhow!("Tweak file not found: {}", tweak.path));
         }
@@ -84,6 +183,7 @@ pub fn inject_tweaks(
             .unwrap_or("")
             .to_lowercase();
 
+        let before = result.injected_dylibs.len() + result.copied_bundles.len() + result.copied_extensions.len();
         log(&format!("Processing tweak: {} ({})", tweak.name, ext));
 
         match ext.as_str() {
@@ -147,9 +247,11 @@ pub fn inject_tweaks(
                 )?;
             }
             _ => {
-                log(&format!("Skipping unsupported tweak format: {}", tweak.name));
+                anyhow::bail!("Unsupported tweak format: {}", tweak.name);
             }
         }
+        let after = result.injected_dylibs.len() + result.copied_bundles.len() + result.copied_extensions.len();
+        ensure!(after > before, "No usable libraries, bundles or selected extensions in {}", tweak.name);
     }
 
     // 2. Embed chosen hooking runtime framework if cached/available & rewrite substrate paths
@@ -224,13 +326,10 @@ pub fn inject_tweaks(
                 dylib_path.push(stem);
             }
             if dylib_path.is_file() {
-                if let Ok(rewritten) = rewrite_macho_dylib_paths(&dylib_path, LEGACY_SUBSTRATE_PATHS, new_sub_path) {
-                    if rewritten > 0 {
-                        log(&format!(
-                            "Patched {} substrate reference(s) in {} -> {}",
-                            rewritten, dylib_name, new_sub_path
-                        ));
-                    }
+                let rewritten = rewrite_macho_dylib_paths(&dylib_path, LEGACY_SUBSTRATE_PATHS, new_sub_path)
+                    .with_context(|| format!("Cannot patch {dylib_name}"))?;
+                if rewritten > 0 {
+                    log(&format!("Patched {rewritten} substrate reference(s) in {dylib_name} -> {new_sub_path}"));
                 }
             }
         }
@@ -246,41 +345,60 @@ pub fn inject_tweaks(
             result.injected_dylibs.push("SideloadSpoofer.dylib".into());
             log("Injected SideloadSpoofer.dylib");
         } else {
-            log("Sideload Spoofer requested (not needed in Preserve Original Bundle ID mode; import SideloadSpoofer.dylib in Settings to use in Duplicate mode)");
+            anyhow::bail!("SideloadSpoofer.dylib is missing. Import it or disable Sideload Spoofer.");
         }
     }
 
-    // 4. Patch main executable: ensure @executable_path/Frameworks rpath and insert LC_LOAD_DYLIB
-    if !dylibs_to_load.is_empty() {
-        ensure_macho_rpath(&main_exec_path, "@executable_path/Frameworks")?;
-        for load_path in &dylibs_to_load {
-            insert_macho_load_dylib(&main_exec_path, load_path)
-                .with_context(|| format!("Failed injecting {} into {:?}", load_path, main_exec_path))?;
-            log(&format!("Injected LC_LOAD_DYLIB -> {}", load_path));
+    if let Some(files) = ipa_files {
+        let mut injected = HashSet::new();
+        for name in &result.injected_dylibs {
+            let base = format!("Frameworks/{name}");
+            let mut binary = frameworks_dir.join(name);
+            let mut entry = base;
+            if let Some(stem) = name.strip_suffix(".framework") {
+                binary.push(stem);
+                entry.push('/');
+                entry.push_str(stem);
+            }
+            ensure!(!files.contains(entry.as_str()) && injected.insert(name.to_lowercase()),
+                "Duplicate library in tweak or IPA: {name}");
+            validate_dylib(&binary).with_context(|| format!("Incompatible tweak {name}"))?;
         }
     }
-
-    result.missing_libraries = missing_libraries(&frameworks_dir, &result.injected_dylibs)?;
+    result.missing_libraries = missing_libraries(&frameworks_dir, &result.injected_dylibs, ipa_files)?;
     if !result.missing_libraries.is_empty() {
         log(&format!("Warning: the app will not open without {}", result.missing_libraries.join(", ")));
     }
-    Ok(result)
+    Ok((result, dylibs_to_load))
 }
 
-fn missing_libraries(frameworks_dir: &Path, injected: &[String]) -> Result<Vec<String>> {
+fn validate_dylib(binary: &Path) -> Result<()> {
+    let data = fs::read(binary)?;
+    for (offset, size) in find_macho_slices(&data)? {
+        let slice = &data[offset..offset + size];
+        if slice[4..8] != CPU_TYPE_ARM64.to_le_bytes() { continue; }
+        let (encrypted, _) = crate::ipa::inspect_library(slice)?;
+        ensure!(!encrypted, "Encrypted library: {}", binary.display());
+        return Ok(());
+    }
+    anyhow::bail!("No ARM64 slice in {}", binary.display())
+}
+
+fn missing_libraries(frameworks_dir: &Path, injected: &[String], ipa_files: Option<&HashSet<&str>>) -> Result<Vec<String>> {
     let mut missing = Vec::new();
     for name in injected {
         let mut binary = frameworks_dir.join(name);
         if let Some(stem) = name.strip_suffix(".framework") {
             binary.push(stem);
         }
-        let Ok(data) = fs::read(&binary) else { continue };
-        let Ok(slices) = find_macho_slices(&data) else { continue };
+        let data = fs::read(&binary).with_context(|| format!("Missing library executable: {name}"))?;
+        let slices = find_macho_slices(&data).with_context(|| format!("Invalid library: {name}"))?;
         for (offset, size) in slices {
             for library in required_libraries(&data[offset..offset + size])? {
                 // Swift runtime libraries ship with iOS. Jailbreak folders do not exist on a stock device.
                 let relative = library.strip_prefix("@rpath/").filter(|path| !path.starts_with("libswift"));
-                let absent = relative.is_some_and(|path| !frameworks_dir.join(path).exists())
+                let absent = relative.is_some_and(|path| !frameworks_dir.join(path).is_file()
+                    && !ipa_files.is_some_and(|files| files.contains(format!("Frameworks/{path}").as_str())))
                     || library.starts_with("/Library/") || library.starts_with("/var/jb/");
                 let label = library.split('/').find(|part| part.ends_with(".framework"))
                     .or(library.rsplit('/').next()).unwrap_or(&library).to_owned();
@@ -331,6 +449,7 @@ fn find_main_executable(app_dir: &Path) -> Result<PathBuf> {
         .and_then(|d| d.get("CFBundleExecutable"))
         .and_then(|v| v.as_string())
         .ok_or_else(|| anyhow!("CFBundleExecutable missing in Info.plist"))?;
+    crate::ipa::validate_component(exec_name)?;
     let exec_path = app_dir.join(exec_name);
     if !exec_path.exists() {
         return Err(anyhow!("Main executable not found: {:?}", exec_path));
@@ -339,7 +458,7 @@ fn find_main_executable(app_dir: &Path) -> Result<PathBuf> {
 }
 
 fn extract_deb(deb_path: &Path, out_dir: &Path) -> Result<()> {
-    unpack_deb(deb_path, out_dir, u64::MAX)
+    unpack_deb(deb_path, out_dir, MAX_TWEAK_BYTES)
 }
 
 fn unpack_deb(deb_path: &Path, out_dir: &Path, limit: u64) -> Result<()> {
@@ -359,20 +478,73 @@ fn unpack_deb(deb_path: &Path, out_dir: &Path, limit: u64) -> Result<()> {
 
         if name.ends_with(".gz") {
             let dec = GzDecoder::new(&bytes[..]);
-            TarArchive::new(dec.take(limit)).unpack(out_dir)?;
+            extract_tar(dec, out_dir, limit)?;
         } else if name.ends_with(".xz") || name.ends_with(".lzma") {
-            let dec = XzDecoder::new(&bytes[..]);
-            TarArchive::new(dec.take(limit)).unpack(out_dir)?;
+            // .lzma packages use the older container, which the plain xz decoder rejects.
+            let dec = XzDecoder::new_stream(&bytes[..], xz2::stream::Stream::new_auto_decoder(512 * 1024 * 1024, 0)?);
+            extract_tar(dec, out_dir, limit)?;
         } else if name.ends_with(".zst") {
             let dec = ruzstd::StreamingDecoder::new(&bytes[..])
                 .map_err(|e| anyhow!("zstd decode error: {:?}", e))?;
-            TarArchive::new(dec.take(limit)).unpack(out_dir)?;
+            extract_tar(dec, out_dir, limit)?;
         } else {
-            TarArchive::new(&bytes[..]).unpack(out_dir)?;
+            extract_tar(&bytes[..], out_dir, limit)?;
         }
         return Ok(());
     }
     Err(anyhow!("No data.tar.* member found in .deb archive"))
+}
+
+fn extract_tar(reader: impl Read, out_dir: &Path, limit: u64) -> Result<()> {
+    let mut archive = TarArchive::new(reader.take(limit + 1));
+    let mut remaining = limit;
+    for (index, item) in archive.entries()?.enumerate() {
+        ensure!(index < 16_384, "Too many files in tweak");
+        let mut item = item?;
+        let kind = item.header().entry_type();
+        ensure!(kind.is_file() || kind.is_dir(), "Links and special files are not supported in tweaks");
+        remaining = remaining.checked_sub(item.size()).context("Tweak exceeds extraction size limit")?;
+        let path = item.path()?;
+        for part in path.components() {
+            match part {
+                std::path::Component::Normal(component) =>
+                    crate::ipa::validate_component(component.to_str().context("Invalid tweak filename")?)?,
+                std::path::Component::CurDir => (),
+                _ => anyhow::bail!("Unsafe tweak path: {}", path.display()),
+            }
+        }
+        ensure!(item.unpack_in(out_dir)?, "Unsafe tweak archive path");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn packages_compressed_with_xz_and_lzma_are_extracted() -> Result<()> {
+    use std::io::Write;
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(5);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar.append_data(&mut header, "Library/tweak.txt", &b"hello"[..])?;
+    let tar = tar.into_inner()?;
+    for (name, stream) in [("data.tar.xz", xz2::stream::Stream::new_easy_encoder(6, xz2::stream::Check::Crc64)?),
+        ("data.tar.lzma", xz2::stream::Stream::new_lzma_encoder(&xz2::stream::LzmaOptions::new_preset(6)?)?)] {
+        let mut encoder = xz2::write::XzEncoder::new_stream(Vec::new(), stream);
+        encoder.write_all(&tar)?;
+        let data = encoder.finish()?;
+        let dir = tempfile::tempdir()?;
+        let package = dir.path().join("tweak.deb");
+        let mut archive = ar::Builder::new(File::create(&package)?);
+        archive.append(&ar::Header::new(name.into(), data.len() as u64), &data[..])?;
+        drop(archive);
+        let output = dir.path().join("out");
+        fs::create_dir_all(&output)?;
+        extract_deb(&package, &output).with_context(|| name.to_owned())?;
+        assert_eq!(fs::read(output.join("Library/tweak.txt"))?, b"hello");
+    }
+    Ok(())
 }
 
 pub fn inspect_tweak_runtime(tweaks: &[TweakItem]) -> Result<bool> {
@@ -455,19 +627,19 @@ fn inspect_runtime_binary(path: &Path, limit: u64) -> Result<bool> {
 
 fn extract_zip_dir(zip_path: &Path, out_dir: &Path) -> Result<()> {
     let mut archive = ZipArchive::new(File::open(zip_path)?)?;
-    extract_zip_archive(&mut archive, out_dir, u64::MAX)
+    extract_zip_archive(&mut archive, out_dir, MAX_TWEAK_BYTES)
 }
 
 fn extract_zip_archive(
     archive: &mut ZipArchive<File>,
     out_dir: &Path,
-    mut remaining: u64,
+    limit: u64,
 ) -> Result<()> {
+    let size = crate::ipa::validate_archive(archive, limit)?;
+    crate::ipa::check_space(out_dir, size)?;
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
-        let Some(rel) = entry.enclosed_name() else {
-            continue;
-        };
+        let rel = entry.enclosed_name().context("Unsafe ZIP entry")?;
         let target = out_dir.join(rel);
         if entry.is_dir() {
             fs::create_dir_all(&target)?;
@@ -475,11 +647,10 @@ fn extract_zip_archive(
             if let Some(p) = target.parent() {
                 fs::create_dir_all(p)?;
             }
-            let mut out = File::create(&target)?;
-            let written = std::io::copy(&mut entry.take(remaining.saturating_add(1)), &mut out)?;
-            remaining = remaining
-                .checked_sub(written)
-                .context("ZIP exceeds the extraction size limit")?;
+            let mut out = File::create_new(&target)?;
+            let expected = entry.size();
+            let written = std::io::copy(&mut entry.take(expected + 1), &mut out)?;
+            ensure!(written == expected, "Invalid ZIP entry length");
         }
     }
     Ok(())
@@ -488,9 +659,7 @@ fn extract_zip_archive(
 pub fn import_runtime_zip(zip_path: &Path, cache_dir: &Path) -> Result<String> {
     let mut archive = ZipArchive::new(File::open(zip_path)?)?;
     const MAX_BYTES: u64 = 64 * 1024 * 1024;
-    if archive.len() > 2048
-        || archive.decompressed_size().is_none_or(|size| size > u128::from(MAX_BYTES))
-    {
+    if archive.len() > 2048 {
         return Err(anyhow!(
             "Runtime ZIP must expand to at most 64 MiB and contain at most 2,048 entries."
         ));
@@ -550,7 +719,8 @@ fn collect_extracted_tweak_dir(
 ) -> Result<()> {
     let mut visited_dirs: Vec<PathBuf> = Vec::new();
 
-    for entry in WalkDir::new(extracted_root).into_iter().flatten() {
+    for entry in WalkDir::new(extracted_root) {
+        let entry = entry?;
         let path = entry.path();
         if path
             .components()
@@ -589,8 +759,9 @@ fn collect_extracted_tweak_dir(
             copy_dir_recursive(path, &dst)?;
             result.copied_bundles.push(name.clone());
             log(&format!("Copied resource bundle: {}", name));
-        } else if path.is_dir() && ext == "appex" && include_extensions {
+        } else if path.is_dir() && ext == "appex" {
             visited_dirs.push(path.to_path_buf());
+            if !include_extensions { continue; }
             let name = path.file_name().unwrap().to_string_lossy().to_string();
             let plugins_dir = app_dir.join("PlugIns");
             fs::create_dir_all(&plugins_dir)?;
@@ -624,8 +795,13 @@ pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         fs::remove_dir_all(dst)?;
     }
     fs::create_dir_all(dst)?;
-    for entry in WalkDir::new(src) {
+    let mut remaining = MAX_TWEAK_BYTES;
+    for entry in WalkDir::new(src).follow_root_links(false) {
         let entry = entry?;
+        ensure!(entry.file_type().is_dir() || entry.file_type().is_file(), "Unsafe file: {}", entry.path().display());
+        if entry.file_type().is_file() {
+            remaining = remaining.checked_sub(entry.metadata()?.len()).context("Framework exceeds size limit")?;
+        }
         let rel = entry.path().strip_prefix(src)?;
         let target = dst.join(rel);
         if entry.path().is_dir() {
@@ -645,6 +821,7 @@ fn binary_references_substrate(path: &Path) -> Result<bool> {
 }
 
 /// Pure-Rust Mach-O load command injector (supports thin 64-bit & Fat/Universal binaries).
+#[cfg(test)]
 pub fn insert_macho_load_dylib(binary_path: &Path, dylib_path: &str) -> Result<()> {
     let mut data = fs::read(binary_path)?;
     let slices = find_macho_slices(&data)?;
@@ -656,6 +833,7 @@ pub fn insert_macho_load_dylib(binary_path: &Path, dylib_path: &str) -> Result<(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn ensure_macho_rpath(binary_path: &Path, rpath: &str) -> Result<()> {
     let mut data = fs::read(binary_path)?;
     let slices = find_macho_slices(&data)?;
@@ -699,6 +877,7 @@ fn find_macho_slices(data: &[u8]) -> Result<Vec<(usize, usize)>> {
     }
     if magic_be == FAT_MAGIC || magic_le == FAT_CIGAM {
         let nfat = u32::from_be_bytes(data[4..8].try_into()?) as usize;
+        ensure!((1..=64).contains(&nfat) && 8 + nfat * 20 <= data.len(), "Invalid FAT header");
         let mut slices = Vec::new();
         for i in 0..nfat {
             let entry_off = 8 + i * 20;
@@ -722,7 +901,28 @@ fn find_macho_slices(data: &[u8]) -> Result<Vec<(usize, usize)>> {
     Err(anyhow!("Unsupported Mach-O header magic: 0x{:08x}", magic_le))
 }
 
+fn validate_commands(slice: &[u8]) -> Result<()> {
+    let ncmds = u32::from_le_bytes(slice[16..20].try_into()?) as usize;
+    let size = u32::from_le_bytes(slice[20..24].try_into()?) as usize;
+    let mut commands = slice.get(32..32 + size).context("Truncated Mach-O load commands")?;
+    for _ in 0..ncmds {
+        let header = commands.get(..8).context("Missing Mach-O load command")?;
+        let cmd = u32::from_le_bytes(header[..4].try_into()?);
+        let len = u32::from_le_bytes(header[4..].try_into()?) as usize;
+        ensure!(len >= 8 && len <= commands.len(), "Invalid Mach-O command length");
+        if cmd == LC_SEGMENT_64 {
+            ensure!(len >= 72, "Truncated Mach-O segment");
+            let count = u32::from_le_bytes(commands[64..68].try_into()?) as usize;
+            ensure!(count <= (len - 72) / 80, "Invalid Mach-O section count");
+        }
+        commands = &commands[len..];
+    }
+    ensure!(commands.is_empty(), "Incorrect Mach-O load command count");
+    Ok(())
+}
+
 fn insert_load_command_64(slice: &mut [u8], cmd_type: u32, path: &str, is_dylib: bool) -> Result<()> {
+    validate_commands(slice)?;
     let header_size = 32usize;
     let ncmds = u32::from_le_bytes(slice[16..20].try_into()?) as usize;
     let sizeofcmds = u32::from_le_bytes(slice[20..24].try_into()?) as usize;
@@ -811,6 +1011,7 @@ fn insert_load_command_64(slice: &mut [u8], cmd_type: u32, path: &str, is_dylib:
 }
 
 fn rewrite_slice_dylib_paths(slice: &mut [u8], old_paths: &[&str], new_path: &str) -> Result<usize> {
+    validate_commands(slice)?;
     let header_size = 32usize;
     let ncmds = u32::from_le_bytes(slice[16..20].try_into()?) as usize;
     let mut sizeofcmds = u32::from_le_bytes(slice[20..24].try_into()?) as usize;
@@ -877,7 +1078,9 @@ fn rewrite_slice_dylib_paths(slice: &mut [u8], old_paths: &[&str], new_path: &st
                             let new_cmdsize = ((str_off + needed) + 7) & !7;
                             let delta = new_cmdsize - cmdsize;
                             let cmds_end = header_size + sizeofcmds;
-                            if cmds_end + delta <= min_section_offset {
+                            ensure!(cmds_end + delta <= min_section_offset,
+                                "Not enough Mach-O header padding to replace {existing}");
+                            {
                                 let tail_start = cursor + cmdsize;
                                 slice.copy_within(tail_start..cmds_end, tail_start + delta);
                                 slice[cursor + 4..cursor + 8]

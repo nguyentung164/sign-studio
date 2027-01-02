@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
@@ -16,11 +16,34 @@ import {
   Terminal,
 } from "lucide-react";
 import { AppleAccountDialog } from "./components/AppleAccountDialog";
+import { AppleIdPrompt } from "./components/AppleIdPrompt";
 import { AppUpdateDialog } from "./components/AppUpdateDialog";
 import { DeviceDockPicker } from "./components/DeviceDockPicker";
 import { LogDrawer } from "./components/LogDrawer";
 import { WindowControls } from "./components/WindowControls";
+import appLogo from "./assets/logo.png";
 import { api } from "./lib/api";
+import { installBatch } from "./lib/installBatch";
+import {
+  applyDeviceSelectionToQueue,
+  attachQueueVariant,
+  findQueueItemByPath,
+  getDeviceAppStatus,
+  getEnabledQueueItems,
+  isStatusNeedingInstall,
+  loadDeviceDisabledBundles,
+  normalizeIpaPath,
+  removeQueueVariant,
+  saveDeviceSelection,
+  setAllQueueItemsEnabled,
+  switchQueueVariant,
+  toggleQueueItemEnabled,
+} from "./lib/ipaQueue";
+import { useDevices } from "./lib/devices";
+import { explainError } from "./lib/explainError";
+import { useSplash } from "./lib/splash";
+import { accountKey, alternateId, combineResults, deviceIssues, notificationOptions, usesTeamId } from "./lib/installPlan";
+import { listHistory, renewalEvent, restoreInstall, useRenewals } from "./lib/renewals";
 import { rememberIpa, toBaseIpa } from "./lib/baseIpas";
 import { I18nProvider, useI18n } from "./lib/i18n";
 import { useAppUpdater } from "./lib/updater";
@@ -29,7 +52,8 @@ import { GithubBuilderPage } from "./pages/GithubBuilderPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SignerPage } from "./pages/SignerPage";
 import {
-  canSignAutomatically,
+  isPersonalTeam,
+  profileRenewalDue,
   createDefaultSigningOptions,
   type AppDatabase,
   type BatchJobResult,
@@ -38,6 +62,9 @@ import {
   type DeviceProgress,
   type DeviceProgressEvent,
   type InstallGuidance,
+  type InstalledAppInfo,
+  type IpaInfo,
+  type IpaImportReport,
   type JobProgressEvent,
   type LogEvent,
   type PlatformInfo,
@@ -46,19 +73,9 @@ import {
   type VaultCertificate,
 } from "./types";
 
-type NavTab = "signer" | "devices" | "github" | "settings";
+const keepNotificationsKey = "signstudio.keepNotifications";
 
-function requiresNewerIos(minimum: string, installed: string): boolean {
-  const version = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?$/;
-  const target = version.exec(minimum.trim());
-  const current = version.exec(installed.trim());
-  if (!target || !current) return false;
-  for (const index of [1, 2, 3]) {
-    const difference = Number(target[index] ?? 0) - Number(current[index] ?? 0);
-    if (difference !== 0) return difference > 0;
-  }
-  return false;
-}
+type NavTab = "signer" | "devices" | "github" | "settings";
 
 function SignStudioApp() {
   const { lang, setLang, t } = useI18n();
@@ -69,26 +86,38 @@ function SignStudioApp() {
     profiles: [],
     presets: [],
     ascConfig: null,
-    altstoreSources: [],
-    githubToken: null,
+    appleId: null,
     autoCleanupAfterInstall: true,
     credentialMigrationPending: false,
   });
   const [keychainCerts, setKeychainCerts] = useState<VaultCertificate[]>([]);
-  const [devices, setDevices] = useState<DeviceInfo[]>([]);
-  const [scanningDevices, setScanningDevices] = useState(false);
-  const [deviceService, setDeviceService] = useState<boolean | null>(null);
-  const scanInProgress = useRef(false);
-  const [selectedDeviceUdids, setSelectedDeviceUdids] = useState<string[]>([]);
+  // macOS also finds Wi-Fi devices through Xcode, which does not announce them.
+  const {
+    devices, pending: pendingDevices, service: deviceService, scanning: scanningDevices, refresh: refreshDevices,
+    selected: selectedDeviceUdids, setSelected: setSelectedDeviceUdids,
+  } = useDevices(platformInfo?.os === "macos");
 
-  const [queue, setQueue] = useState<QueueItem[]>([]);
-  const queueRef = useRef<QueueItem[]>(queue);
-  queueRef.current = queue;
+  const [queue, setQueueState] = useState<QueueItem[]>([]);
+  const queueRef = useRef<QueueItem[]>([]);
+  // Import requests can finish before React renders the previous queue change.
+  const setQueue = useCallback((update: (previous: QueueItem[]) => QueueItem[]) => {
+    queueRef.current = update(queueRef.current);
+    setQueueState(queueRef.current);
+  }, []);
+  const [pendingIpaPaths, setPendingIpaPaths] = useState<string[]>([]);
+  const pendingIpas = useRef(new Map<string, { path: string; requests: number }>());
+  const [ipaImportReport, setIpaImportReport] = useState<IpaImportReport | null>(null);
+  const ipaImport = useRef(Promise.resolve());
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const [installResults, setInstallResults] = useState<Record<string, BatchJobResult>>({});
   const [installProgress, setInstallProgress] = useState<Record<string, Record<string, DeviceProgress>>>({});
+  const [deviceAppsByUdid, setDeviceAppsByUdid] = useState<Record<string, InstalledAppInfo[]>>({});
+  const [inventoryEpoch, setInventoryEpoch] = useState(0);
   const [guidance, setGuidance] = useState<InstallGuidance | null>(null);
+  const singleDeviceUdid = selectedDeviceUdids.length === 1 ? selectedDeviceUdids[0] : null;
+  const singleDeviceRef = useRef<string | null>(singleDeviceUdid);
+  singleDeviceRef.current = singleDeviceUdid;
   const [readiness, setReadiness] = useState<{ issues: PreflightIssue[] | null; error: string | null }>({ issues: null, error: null });
 
   const [logs, setLogs] = useState<LogEvent[]>([]);
@@ -100,17 +129,45 @@ function SignStudioApp() {
   const updater = useAppUpdater(platformInfo?.os, appOperation);
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
   const [appleDialogOpen, setAppleDialogOpen] = useState(false);
+  const [appleSessionExpired, setAppleSessionExpired] = useState(false);
+  const appleConnected = !!(db.appleId || db.ascConfig);
+  const appleAccount = accountKey(db);
+  const cancelBatch = useRef(false);
+  const sessionAnswer = useRef<((renewed: boolean) => void) | null>(null);
+  const [stopping, setStopping] = useState(false);
+  const previousAppleAccount = useRef(appleAccount);
 
   const checkForUpdate = async () => {
     if (await updater.checkNow()) setUpdateDialogOpen(true);
   };
 
-  const notify = useCallback((msg: string, type: "success" | "error" = "success") => {
+  const notify = useCallback((message: string, type: "success" | "error" = "success") => {
+    const msg = type === "error" ? explainError(message, lang) : message;
     setToast({ msg, type });
     setTimeout(() => {
       setToast((cur) => (cur?.msg === msg ? null : cur));
-    }, 4000);
+    }, type === "error" ? 9000 : 4000);
+  }, [lang]);
+
+  /** Renewals and installs share one slot, so they never touch the same device or account together. */
+  const claimOperation = useCallback(() => {
+    if (appOperation.current) return null;
+    appOperation.current = "batch";
+    cancelBatch.current = false;
+    setIsRunning(true);
+    return () => {
+      appOperation.current = null;
+      setIsRunning(false);
+      setStopping(false);
+    };
   }, []);
+
+  /** Opens the sign-in dialog. Resolves to true when the user signed in again. */
+  const reconnectApple = useCallback(() => new Promise<boolean>((resolve) => {
+    sessionAnswer.current = resolve;
+    setAppleSessionExpired(true);
+    setAppleDialogOpen(true);
+  }), []);
 
   const allCertificates = useMemo(
     () => [...db.certificates, ...keychainCerts],
@@ -130,15 +187,6 @@ function SignStudioApp() {
     // Reconcile any queued jobs referencing a deleted cert/profile
     const validCertIds = new Set([...database.certificates, ...kc].map((c) => c.id));
     const validProfileIds = new Set(database.profiles.map((p) => p.id));
-    const fallbackCert =
-      [...database.certificates, ...kc].find((c) => c.certType === "Distribution")?.id ??
-      [...database.certificates, ...kc][0]?.id ??
-      null;
-    const fallbackProfile =
-      database.profiles.find((p) => p.apsEnvironment === "production")?.id ??
-      database.profiles[0]?.id ??
-      null;
-
     setQueue((prev) =>
       prev.map((item) => {
         const certMissing = item.options.certId && !validCertIds.has(item.options.certId);
@@ -148,36 +196,60 @@ function SignStudioApp() {
           ...item,
           options: {
             ...item.options,
-            certId: certMissing ? fallbackCert : item.options.certId,
-            profileId: profMissing ? fallbackProfile : item.options.profileId,
+            certId: certMissing ? null : item.options.certId,
+            profileId: profMissing ? null : item.options.profileId,
           },
         };
       })
     );
-  }, []);
+    return database;
+  }, [setQueue]);
 
-  const refreshDevices = useCallback(async () => {
-    if (scanInProgress.current) return;
-    scanInProgress.current = true;
-    setScanningDevices(true);
-    try {
-      const scan = await api.scanInstallDevices();
-      setDevices(scan.devices);
-      setDeviceService(scan.usbServiceAvailable);
-      // Retain explicit selections that are still connected.
-      setSelectedDeviceUdids((previous) => previous.filter((id) => scan.devices.some((device) => device.udid === id)));
-    } catch {
-      setDeviceService(null);
-    } finally {
-      scanInProgress.current = false;
-      setScanningDevices(false);
-    }
-  }, []);
+  useRenewals(db, devices, isRunning || updater.phase === "installing", claimOperation, refreshVault, notify);
 
+  const invalidateResult = useCallback(async (id: string) => {
+    setInstallResults((prev) => {
+      if (!(id in prev)) return prev;
+      const { [id]: _removed, ...next } = prev;
+      return next;
+    });
+    setInstallProgress((prev) => {
+      if (!(id in prev)) return prev;
+      const { [id]: _removed, ...next } = prev;
+      return next;
+    });
+    await api.invalidateRetry(id).catch((error: unknown) => notify(String(error), "error"));
+  }, [notify]);
+
+  // Signing files and team-specific Bundle IDs of one account do not work with another.
   useEffect(() => {
-    refreshVault();
-    refreshDevices();
-  }, [refreshVault, refreshDevices]);
+    const previous = previousAppleAccount.current;
+    previousAppleAccount.current = appleAccount;
+    if (previous === appleAccount) return;
+    for (const item of queueRef.current) void invalidateResult(item.jobId);
+    setQueue((queued) => queued.map((item) => {
+      const teamSpecific = usesTeamId(item);
+      return { ...item, manualSigning: false, status: "queued", stage: "ready", message: t("ready"), percent: 0, outputIpa: null,
+        options: { ...item.options, certId: null, profileId: null, keychainIdentity: null,
+        ...(teamSpecific && { bundleIdMode: "preserve_original", customBundleId: null }) } };
+    }));
+  }, [appleAccount, invalidateResult, setQueue, t]);
+
+  const vaultTask = useRef<ReturnType<typeof refreshVault> | null>(null);
+  const openVault = () => (vaultTask.current ??= refreshVault());
+  const revealed = useSplash([
+    { label: t("splash_vault"), message: t("splash_vault_run"), run: async () => { await openVault(); return { label: t("splash_vault") }; } },
+    { label: t("splash_apple"), message: t("splash_apple_run"), run: async () => {
+      const database = await openVault();
+      const connected = !!(database.appleId || database.ascConfig);
+      return { label: t(connected ? "splash_apple_on" : "splash_apple_off"), note: !connected };
+    } },
+    { label: t("splash_devices"), message: t("splash_devices_run"), run: async () => {
+      const scan = await refreshDevices();
+      if (!scan?.devices.length) return { label: t(scan?.usbServiceAvailable === false ? "splash_devices_service" : "splash_devices_none"), note: true };
+      return { label: scan.devices.length === 1 ? scan.devices[0].name : `${scan.devices.length} ${t("btn_devices_unit")}` };
+    } },
+  ], t("splash_ready"));
 
   // Subscribe to realtime Rust events (logs & job progress)
   useEffect(() => {
@@ -211,61 +283,64 @@ function SignStudioApp() {
       unlistenLog.then((fn) => fn());
       unlistenProg.then((fn) => fn());
     };
-  }, []);
+  }, [setQueue]);
 
   const handleAddIpas = useCallback(
     async (paths: string[]) => {
-      const defaultDistCert =
+      const publishPending = () => setPendingIpaPaths(Array.from(pendingIpas.current.values(), ({ path }) => path));
+      const findByPath = (key: string) => findQueueItemByPath(queueRef.current, key);
+      const beginPending = (path: string, key: string) => {
+        const entry = pendingIpas.current.get(key);
+        if (entry) entry.requests++;
+        else pendingIpas.current.set(key, { path, requests: 1 });
+      };
+      const requests = paths.map((path) => {
+        const key = normalizeIpaPath(path);
+        const pending = !findByPath(key);
+        if (pending) beginPending(path, key);
+        return { path, key, pending };
+      });
+      if (requests.some(({ pending }) => pending)) publishPending();
+
+      const defaultDistCert = appleConnected ? null :
         allCertificates.find((c) => c.certType === "Distribution")?.id ??
         allCertificates[0]?.id ??
         null;
-      const defaultPushProfile =
+      const defaultPushProfile = appleConnected ? null :
         db.profiles.find((p) => p.apsEnvironment === "production")?.id ??
         db.profiles[0]?.id ??
         null;
 
-      const normalizePath = (p: string) => p.trim().toLowerCase();
-      const existingPaths = new Set(queueRef.current.map((q) => normalizePath(q.ipa.path)));
-      const existingBundleIds = new Set(
-        queueRef.current.map((q) => q.ipa.bundleId.toLowerCase())
-      );
+      const result: Omit<IpaImportReport, "id"> = { added: 0, duplicates: [], failures: [] };
 
-      const added: QueueItem[] = [];
-      const duplicateNames: string[] = [];
-      let matchedExistingJobId: string | null = null;
-
-      for (const path of paths) {
-        const normPath = normalizePath(path);
-        const existingByPath = queueRef.current.find(
-          (q) => normalizePath(q.ipa.path) === normPath
-        );
-        if (existingPaths.has(normPath)) {
-          duplicateNames.push(
-            existingByPath?.ipa.displayName || path.split(/[\\/]/).pop() || path
-          );
-          if (existingByPath && !matchedExistingJobId) {
-            matchedExistingJobId = existingByPath.jobId;
-          }
-          continue;
-        }
-
+      const inspect = async ({ path, key, pending }: (typeof requests)[number]) => {
         try {
+          const samePath = findByPath(key);
+          if (samePath) {
+            result.duplicates.push({ jobId: samePath.jobId, kind: "same_path", path });
+            return;
+          }
+          if (!pending) {
+            beginPending(path, key);
+            pending = true;
+            publishPending();
+          }
           const ipa = await api.inspectIpa(path);
           if (!ipa.isEncrypted) rememberIpa(toBaseIpa(ipa));
-          const normBundle = ipa.bundleId.toLowerCase();
-          if (existingBundleIds.has(normBundle)) {
-            const existingByBundle = queueRef.current.find(
-              (q) => q.ipa.bundleId.toLowerCase() === normBundle
-            );
-            duplicateNames.push(ipa.displayName || ipa.bundleId);
-            if (existingByBundle && !matchedExistingJobId) {
-              matchedExistingJobId = existingByBundle.jobId;
-            }
-            continue;
+          const queuedDuringInspection = findByPath(key);
+          if (queuedDuringInspection) {
+            result.duplicates.push({ jobId: queuedDuringInspection.jobId, kind: "same_path", path });
+            return;
           }
-
-          existingPaths.add(normPath);
-          existingBundleIds.add(normBundle);
+          const normBundle = ipa.bundleId.toLowerCase();
+          const existing = queueRef.current.find((item) => item.ipa.bundleId.toLowerCase() === normBundle);
+          if (existing) {
+            setQueue((previous) => previous.map((item) =>
+              item.jobId !== existing.jobId ? item : attachQueueVariant(item, ipa, t("ready"), false)
+            ));
+            result.duplicates.push({ jobId: existing.jobId, kind: "same_bundle", ipa });
+            return;
+          }
 
           const matchedPreset = db.presets.find((pr) => pr.matchBundleId === ipa.bundleId);
           const rawOptions = matchedPreset
@@ -274,83 +349,174 @@ function SignStudioApp() {
           // Reconcile stale certId/profileId from saved presets if they were deleted from Vault
           const options: SigningOptions = {
             ...rawOptions,
+            keychainIdentity: appleConnected ? null : rawOptions.keychainIdentity,
             certId:
-              rawOptions.certId && allCertificates.some((c) => c.id === rawOptions.certId)
+              !appleConnected && rawOptions.certId && allCertificates.some((c) => c.id === rawOptions.certId)
                 ? rawOptions.certId
                 : defaultDistCert,
             profileId:
-              rawOptions.profileId && db.profiles.some((p) => p.id === rawOptions.profileId)
+              !appleConnected && rawOptions.profileId && db.profiles.some((p) => p.id === rawOptions.profileId)
                 ? rawOptions.profileId
                 : defaultPushProfile,
           };
 
-          added.push({
+          const activeUdid = singleDeviceRef.current;
+          const item: QueueItem = {
             jobId: crypto.randomUUID(),
+            enabled: !(activeUdid && loadDeviceDisabledBundles(activeUdid).has(ipa.bundleId.toLowerCase())),
             ipa,
+            variants: [ipa],
             options,
             status: "queued",
             stage: "ready",
             percent: 0,
             message: t("ready"),
             outputIpa: null,
-          });
+          };
+          // Repeat the last choice, so every mod of this user keeps its notifications.
+          if (!matchedPreset && appleConnected && !isPersonalTeam(db.appleId) && localStorage.getItem(keepNotificationsKey) === "true"
+            && ipa.plugins.some((plugin) => plugin.isNotification)) {
+            item.options = { ...options, ...notificationOptions(item, true) };
+          }
+          setQueue((previous) => [...previous, item]);
+          if (!result.added && !appOperation.current) setSelectedJobId(item.jobId);
+          result.added++;
         } catch (e: unknown) {
-          notify(`IPA error: ${String(e)}`, "error");
+          result.failures.push({ path, error: String(e) });
+        } finally {
+          if (pending) {
+            const entry = pendingIpas.current.get(key);
+            if (entry && --entry.requests === 0) pendingIpas.current.delete(key);
+            publishPending();
+          }
         }
-      }
+      };
 
-      if (added.length > 0) {
-        setQueue((prev) => {
-          const prevPaths = new Set(prev.map((q) => normalizePath(q.ipa.path)));
-          const prevBundles = new Set(prev.map((q) => q.ipa.bundleId.toLowerCase()));
-          const uniqueAdded = added.filter(
-            (a) =>
-              !prevPaths.has(normalizePath(a.ipa.path)) &&
-              !prevBundles.has(a.ipa.bundleId.toLowerCase())
-          );
-          return [...prev, ...uniqueAdded];
-        });
-        setSelectedJobId(added[0].jobId);
-
-        if (duplicateNames.length > 0) {
-          notify(
-            lang === "vi"
-              ? `Đã thêm ${added.length} IPA · Bỏ qua ${duplicateNames.length} IPA bị trùng (${duplicateNames.join(", ")})`
-              : `Added ${added.length} IPA(s) · Skipped ${duplicateNames.length} duplicate (${duplicateNames.join(", ")})`,
-            "success"
-          );
-        } else {
-          notify(
-            lang === "vi"
-              ? `Đã thêm ${added.length} tệp IPA vào hàng đợi`
-              : `Added ${added.length} IPA${added.length > 1 ? "s" : ""} to batch queue`,
-            "success"
-          );
+      // Pickers and drag-and-drop share one reader. Every pending path is already visible.
+      const importFiles = ipaImport.current.then(async () => {
+        for (const request of requests) await inspect(request);
+        if (requests.length) {
+          if (result.duplicates.length > 0 || result.failures.length > 0) {
+            setIpaImportReport((previous) => ({ id: (previous?.id ?? 0) + 1, ...result }));
+            if (!result.added && result.duplicates.length > 0 && !appOperation.current) {
+              setSelectedJobId(result.duplicates[0].jobId);
+            }
+          } else {
+            setIpaImportReport(null);
+          }
         }
-      } else if (duplicateNames.length > 0) {
-        if (matchedExistingJobId) {
-          setSelectedJobId(matchedExistingJobId);
-        }
-        notify(
-          lang === "vi"
-            ? `IPA đã có trong hàng đợi: ${duplicateNames.join(", ")}`
-            : `IPA already in queue: ${duplicateNames.join(", ")}`,
-          "error"
-        );
-      }
+      });
+      ipaImport.current = importFiles;
+      await importFiles;
     },
-    [allCertificates, db.profiles, db.presets, lang, notify, t]
+    [allCertificates, appleConnected, db.appleId, db.profiles, db.presets, setQueue, t]
   );
 
-  // A built IPA takes the place of the same app in the queue and keeps its options.
+  const switchQueuedIpa = (jobId: string, ipa: IpaInfo) => {
+    if (appOperation.current) return false;
+    const existing = queueRef.current.find((item) => item.jobId === jobId);
+    if (!existing) return false;
+    const { changed } = switchQueueVariant(existing, ipa, t("ready"));
+    if (!changed) {
+      setSelectedJobId(jobId);
+      return false;
+    }
+    setQueue((previous) => previous.map((item) =>
+      item.jobId !== jobId ? item : switchQueueVariant(item, ipa, t("ready")).item
+    ));
+    void invalidateResult(jobId);
+    setSelectedJobId(jobId);
+    return true;
+  };
+
+  const removeQueuedVariant = (jobId: string, path: string) => {
+    if (appOperation.current) return;
+    const existing = queueRef.current.find((item) => item.jobId === jobId);
+    if (!existing) return;
+    const { removed, switched } = removeQueueVariant(existing, path, t("ready"));
+    if (!removed) return;
+    setQueue((previous) => previous.map((item) =>
+      item.jobId !== jobId ? item : removeQueueVariant(item, path, t("ready")).item
+    ));
+    if (switched) void invalidateResult(jobId);
+  };
+
+  const dismissJobDuplicateNotice = (jobId: string) => {
+    setIpaImportReport((previous) => {
+      if (!previous) return null;
+      const duplicates = previous.duplicates.filter((duplicate) => duplicate.jobId !== jobId);
+      if (duplicates.length === 0 && previous.failures.length === 0) return null;
+      return { ...previous, duplicates };
+    });
+  };
+
+  const handleToggleJobEnabled = (jobId: string) => {
+    if (isRunning) return;
+    setQueue((previous) => {
+      const next = toggleQueueItemEnabled(previous, jobId);
+      if (singleDeviceRef.current) saveDeviceSelection(singleDeviceRef.current, next);
+      return next;
+    });
+  };
+
+  const handleSetAllJobsEnabled = (enabled: boolean) => {
+    if (isRunning) return;
+    setQueue((previous) => {
+      const next = setAllQueueItemsEnabled(previous, enabled);
+      if (singleDeviceRef.current) saveDeviceSelection(singleDeviceRef.current, next);
+      return next;
+    });
+  };
+
+  const teamId = db.appleId?.teamId ?? db.ascConfig?.teamId ?? undefined;
+  const activeDeviceApps = singleDeviceUdid ? deviceAppsByUdid[singleDeviceUdid] : undefined;
+
+  const handleSelectNeededJobs = () => {
+    if (isRunning || !activeDeviceApps) return;
+    setQueue((previous) => {
+      const next = previous.map((item) => ({
+        ...item,
+        enabled: isStatusNeedingInstall(getDeviceAppStatus(item, activeDeviceApps, teamId)),
+      }));
+      if (singleDeviceRef.current) saveDeviceSelection(singleDeviceRef.current, next);
+      return next;
+    });
+  };
+
+  // Apply remembered per-device IPA selection when switching between devices.
+  useEffect(() => {
+    if (!singleDeviceUdid) return;
+    const disabled = loadDeviceDisabledBundles(singleDeviceUdid);
+    setQueue((previous) => applyDeviceSelectionToQueue(previous, disabled));
+  }, [singleDeviceUdid, setQueue]);
+
+  // Keep installed apps inventory fresh for the selected paired device so cards show live status.
+  const singlePairedDevice = useMemo(
+    () => (singleDeviceUdid ? devices.find((d) => d.udid === singleDeviceUdid && d.paired) ?? null : null),
+    [devices, singleDeviceUdid]
+  );
+  useEffect(() => {
+    if (!singlePairedDevice) return;
+    let active = true;
+    const udid = singlePairedDevice.udid;
+    void api.listDeviceApps(udid).then(
+      (apps) => {
+        if (active) setDeviceAppsByUdid((prev) => ({ ...prev, [udid]: apps }));
+      },
+      () => {},
+    );
+    return () => { active = false; };
+  }, [singlePairedDevice?.udid, inventoryEpoch]);
+
+  // A built IPA takes the place of the same app in the queue and keeps its options and previous variants.
   const handleAddBuiltIpa = async (path: string) => {
     const ipa = await api.inspectIpa(path);
     const existing = queueRef.current.find((item) => item.ipa.bundleId.toLowerCase() === ipa.bundleId.toLowerCase());
     if (existing && !appOperation.current) {
-      setQueue((previous) => previous.map((item) => item.jobId !== existing.jobId ? item : {
-        ...item, ipa, status: "queued", stage: "ready", percent: 0, message: t("ready"), outputIpa: null,
-      }));
-      setInstallResults((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => id !== existing.jobId)));
+      setQueue((previous) => previous.map((item) =>
+        item.jobId !== existing.jobId ? item : { ...attachQueueVariant(item, ipa, t("ready"), true), enabled: true }
+      ));
+      void invalidateResult(existing.jobId);
       setSelectedJobId(existing.jobId);
     } else {
       await handleAddIpas([path]);
@@ -360,15 +526,18 @@ function SignStudioApp() {
 
   // Native OS drag-and-drop
   useEffect(() => {
+    let active = true;
     let unlisten: (() => void) | undefined;
     getCurrentWebview()
       .onDragDropEvent(async (event) => {
+        if (!active) return;
         if (event.payload.type === "over" || event.payload.type === "enter") {
           setIsDraggingOver(true);
         } else if (event.payload.type === "leave") {
           setIsDraggingOver(false);
         } else if (event.payload.type === "drop") {
           setIsDraggingOver(false);
+          if (appOperation.current) return;
           const paths = event.payload.paths;
           const ipas = paths.filter((p) => p.toLowerCase().endsWith(".ipa"));
           const profiles = paths.filter((p) => p.toLowerCase().endsWith(".mobileprovision"));
@@ -379,8 +548,8 @@ function SignStudioApp() {
 
           if (ipas.length > 0) {
             setAppleDialogOpen(false);
-            await handleAddIpas(ipas);
             setActiveTab("signer");
+            await handleAddIpas(ipas);
           }
           if (profiles.length > 0) {
             for (const pf of profiles) {
@@ -399,6 +568,7 @@ function SignStudioApp() {
             );
           }
           if (tweaks.length > 0 && selectedJobId) {
+            void invalidateResult(selectedJobId);
             const newTweaks = tweaks.map((p) => {
               const name = p.split(/[\\/]/).pop() || p;
               const kind = name.split(".").pop()?.toLowerCase() || "dylib";
@@ -414,7 +584,7 @@ function SignStudioApp() {
                   (tw) => !existingTweakPaths.has(tw.path.trim().toLowerCase())
                 );
                 return {
-                  ...item,
+                  ...item, status: "queued", message: t("ready"), outputIpa: null, stage: "ready", percent: 0,
                   options: {
                     ...item.options,
                     tweaks: [...item.options.tweaks, ...uniqueTweaks],
@@ -432,16 +602,19 @@ function SignStudioApp() {
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        if (active) unlisten = fn;
+        else fn();
       })
       .catch(() => {});
     return () => {
-      if (unlisten) unlisten();
+      active = false;
+      unlisten?.();
     };
-  }, [handleAddIpas, lang, notify, refreshVault, selectedJobId]);
+  }, [handleAddIpas, invalidateResult, lang, notify, refreshVault, selectedJobId, setQueue, t]);
 
   const handleRemoveJob = (jobId: string) => {
     if (isRunning) return;
+    void invalidateResult(jobId);
     setQueue((prev) => {
       const next = prev.filter((q) => q.jobId !== jobId);
       if (selectedJobId === jobId) {
@@ -453,6 +626,7 @@ function SignStudioApp() {
 
   const handleClearCompleted = () => {
     if (isRunning) return;
+    queue.filter((item) => item.status === "success").forEach((item) => void invalidateResult(item.jobId));
     setQueue((prev) => {
       const next = prev.filter((q) => q.status !== "success");
       if (selectedJobId && !next.some((q) => q.jobId === selectedJobId)) {
@@ -464,10 +638,14 @@ function SignStudioApp() {
 
   const handleUpdateOptions = (jobId: string, patch: Partial<SigningOptions>) => {
     if (isRunning) return;
+    void invalidateResult(jobId);
+    const source = patch.certId || patch.profileId || patch.keychainIdentity ? true
+      : patch.certId === null && patch.profileId === null ? false : undefined;
     setQueue((prev) =>
       prev.map((item) =>
         item.jobId === jobId
-          ? { ...item, options: { ...item.options, ...patch }, status: "queued", percent: 0 }
+          ? { ...item, manualSigning: source ?? item.manualSigning, options: { ...item.options, ...patch },
+            status: "queued", stage: "ready", outputIpa: null, message: t("ready"), percent: 0 }
           : item
       )
     );
@@ -475,15 +653,18 @@ function SignStudioApp() {
 
   const handleApplyOptionsToAll = (src: SigningOptions) => {
     if (isRunning) return;
+    const manualSigning = queue.find((item) => item.options === src)?.manualSigning;
+    queue.forEach((item) => void invalidateResult(item.jobId));
     setQueue((prev) =>
       prev.map((item) => ({
-        ...item,
+        ...item, manualSigning, status: "queued", stage: "ready", outputIpa: null, message: t("ready"), percent: 0,
         options: {
           ...item.options,
           signingMode: src.signingMode,
-          certId: src.certId,
-          profileId: src.profileId,
+          certId: appleConnected && !manualSigning ? null : src.certId,
+          profileId: appleConnected && !manualSigning ? null : src.profileId,
           bundleIdMode: src.bundleIdMode,
+          keepNotifications: src.keepNotifications,
           enableFileSharing: src.enableFileSharing,
           removeSupportedDevices: src.removeSupportedDevices,
           removeWatchApp: src.removeWatchApp,
@@ -519,25 +700,9 @@ function SignStudioApp() {
     [devices, selectedDeviceUdids]
   );
 
-  const shouldRescan = activeTab === "signer" && !!selectedIpa && !isRunning
-    && (devices.length === 0 || devices.some((device) => !device.paired));
-  useEffect(() => {
-    if (!shouldRescan) return;
-    const interval = window.setInterval(() => { void refreshDevices(); }, 7000);
-    return () => window.clearInterval(interval);
-  }, [shouldRescan, refreshDevices]);
-
   const checkJob = useCallback(async (ipa: QueueItem["ipa"], options: SigningOptions) => {
     const issues = await api.preflightJob(ipa, options, selectedDeviceUdids);
-    if (options.signingMode !== "export_ipa") {
-      for (const device of selectedDevices.filter((device) => !device.paired)) {
-        issues.push({ code: "target_unpaired", detail: device.udid });
-      }
-      const minimum = options.signingMode === "normal_install" ? ipa.minIosVersion : options.customMinIos || ipa.minIosVersion;
-      for (const device of selectedDevices.filter((entry) => requiresNewerIos(minimum, entry.iosVersion))) {
-        issues.push({ code: "target_os", detail: `${device.name} · iOS ${device.iosVersion} → ${minimum}+` });
-      }
-    }
+    for (const device of selectedDevices) issues.push(...deviceIssues(ipa, options, device));
     return issues;
   }, [selectedDevices, selectedDeviceUdids]);
 
@@ -551,7 +716,9 @@ function SignStudioApp() {
         const issues = await checkJob(selectedIpa, selectedOptions);
         if (!current) return;
         setReadiness({ issues, error: null });
-        const suggestPair = issues.some(({ code }) => code.startsWith("profile_") || code.startsWith("cert_"));
+        // With an Apple ID, installs fetch a fresh profile instead of reusing one that may expire soon.
+        const suggestPair = !(db.appleId && selectedDeviceUdids.length > 0)
+          && issues.some(({ code }) => code.startsWith("profile_") || code.startsWith("cert_"));
         if (selectedDeviceUdids.length === 0 && !suggestPair) return;
         const suggestions = await api.installGuidance(selectedIpa, selectedOptions, selectedDeviceUdids, suggestPair)
           .catch(() => null);
@@ -561,111 +728,93 @@ function SignStudioApp() {
       }
     }, 140);
     return () => { current = false; window.clearTimeout(timer); };
-  }, [selectedIpa, selectedOptions, checkJob, selectedDeviceUdids, db.profiles, allCertificates]);
+  }, [selectedIpa, selectedOptions, checkJob, selectedDeviceUdids, db.profiles, db.appleId, allCertificates]);
 
-  // Finds or creates the certificate and profile for one IPA, then returns the item ready to sign.
-  const prepareSigning = async (item: QueueItem): Promise<QueueItem> => {
-    const { ipa, options, jobId } = item;
-    const update = (patch: Partial<QueueItem>) =>
-      setQueue((previous) => previous.map((queued) => queued.jobId === jobId ? { ...queued, ...patch } : queued));
-    update({ status: "running", stage: "apple", percent: 5, message: t("guide_apple") });
-    try {
-      const { signingPair } = await api.installGuidance(ipa, options, selectedDeviceUdids, true);
-      const patch: Partial<SigningOptions> = { keychainIdentity: null };
-      if (signingPair) {
-        patch.certId = signingPair.certId;
-        patch.profileId = signingPair.profileId;
-      } else {
-        const custom = options.bundleIdMode === "custom";
-        const bundleId = custom ? options.customBundleId?.trim() ?? "" : ipa.bundleId;
-        const { certificate, profile } = await api.ascPrepareSigning({
-          appName: options.customDisplayName || ipa.displayName,
-          bundleId,
-          deviceUdids: selectedDeviceUdids,
-          preferredCertId: options.certId,
-          allowBundleChange: !custom,
-          richNotifications: ipa.plugins.some((plugin) => plugin.isNotification),
-        });
-        patch.certId = certificate.id;
-        patch.profileId = profile.id;
-        if (profile.bundleIdPattern !== bundleId) {
-          patch.bundleIdMode = "custom";
-          patch.customBundleId = profile.bundleIdPattern;
-        }
-        await refreshVault();
-      }
-      const ready: QueueItem = { ...item, status: "queued", stage: "ready", percent: 0, message: t("ready"), options: { ...options, ...patch } };
-      update(ready);
-      return ready;
-    } catch (error) {
-      update({ status: "error", stage: "apple", message: String(error) });
-      setInstallResults((previous) => ({
-        ...previous,
-        [jobId]: { jobId, outputIpa: null, error: String(error), devices: [], canRetry: false, retryUntil: null },
-      }));
-      throw error;
-    }
+  const renewalDue = (item: QueueItem) =>
+    !!db.appleId && profileRenewalDue(db.profiles.find(({ id }) => id === item.options.profileId), isPersonalTeam(db.appleId));
+
+  const publish = (result: BatchJobResult) => {
+    window.dispatchEvent(new Event(renewalEvent));
+    const error = result.error ?? result.devices.find((device) => device.error)?.error;
+    setInstallResults((previous) => ({ ...previous, [result.jobId]: result }));
+    setQueue((prev) => prev.map((item) => item.jobId === result.jobId ? {
+      ...item, status: error ? "error" : "success", percent: 100, outputIpa: result.outputIpa,
+      message: error || t("install_succeeded"), stage: error ? "error" : "done",
+    } : item));
   };
 
-  const handleRunBatch = async (only?: QueueItem) => {
-    const jobs = only ? [only] : [...queue];
-    if (jobs.length === 0 || appOperation.current) return;
-    appOperation.current = "batch";
-    setIsRunning(true);
+  const handleRunBatch = async (only?: QueueItem, targets = selectedDevices) => {
+    if (!only && pendingIpas.current.size) return;
+    const jobs = only ? [only] : getEnabledQueueItems(queue);
+    const release = jobs.length ? claimOperation() : null;
+    if (!release) return;
     try {
-      setInstallResults((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => !jobs.some((job) => job.jobId === id))));
-      for (const [index, queued] of jobs.entries()) {
-        let item = queued;
-        let issues = await checkJob(item.ipa, item.options);
-        if (canSignAutomatically(item.options.signingMode, issues, !!db.ascConfig, selectedDeviceUdids.length)) {
-          setSelectedJobId(item.jobId);
-          item = await prepareSigning(item);
-          jobs[index] = item;
-          issues = await checkJob(item.ipa, item.options);
-        }
-        if (issues.length > 0) {
-          setSelectedJobId(item.jobId);
-          setActiveTab("signer");
-          setReadiness({ issues, error: null });
-          notify(`${item.ipa.displayName} · ${t(`check_${issues[0].code}`)}`, "error");
-          return;
-        }
-      }
-      setInstallProgress((previous) => Object.fromEntries(Object.entries(previous).filter(([id]) => !jobs.some((job) => job.jobId === id))));
-      const requests = jobs.map((item) => ({
-        jobId: item.jobId,
-        ipaPath: item.ipa.path,
-        options: item.options,
-        deviceUdids: selectedDeviceUdids,
-      }));
-      const results = await api.runBatchJobs(requests);
-      setInstallResults((previous) => ({ ...previous, ...Object.fromEntries(results.map((result) => [result.jobId, result])) }));
-      const failed = results.filter((result) => result.error || result.devices.some((device) => device.error));
-      if (failed[0]) {
-        setSelectedJobId(failed[0].jobId);
+      const outcomes = await installBatch({
+        api, listHistory, db, jobs, devices: targets, results: installResults, explicit: !!only, t, publish,
+        cancelled: () => cancelBatch.current,
+        invalidate: invalidateResult,
+        explain: (error) => explainError(error, lang),
+        confirm: (title, message) => ask(message, { title, kind: "warning", okLabel: t("install_continue"), cancelLabel: t("cancel") }),
+        reconnect: reconnectApple,
+        update: (id, patch) => {
+          setSelectedJobId(id);
+          setQueue((prev) => prev.map((item) => item.jobId === id ? { ...item, ...patch } : item));
+        },
+      });
+      const failed = outcomes.find((r) => r.error || r.devices.some((d) => d.error));
+      if (failed) {
+        setSelectedJobId(failed.jobId);
         setActiveTab("signer");
         setLogDrawerOpen(false);
       }
-      notify(`${t("install_batch_completed")} ${results.length - failed.length}/${results.length} IPA`,
-        failed.length > 0 ? "error" : "success");
-      await refreshVault();
+      const counts = outcomes.flatMap((r) => r.devices.length
+        ? r.devices.filter((d) => targets.some((target) => target.udid === d.udid)).map((d) => !d.error) : [!r.error]);
+      notify(cancelBatch.current ? t("install_paused") : !outcomes.length ? t("install_completed_all")
+        : `${t("install_batch_completed")} ${counts.filter(Boolean).length}/${counts.length}`, failed ? "error" : "success");
     } catch (error: unknown) {
       notify(String(error), "error");
     } finally {
-      appOperation.current = null;
-      setIsRunning(false);
+      setInventoryEpoch((n) => n + 1);
+      try { await refreshVault(); } catch (error) { notify(String(error), "error"); }
+      release();
     }
   };
 
   const handleRetryInstallation = async (item: QueueItem, udids: string[], replace: boolean, verifyFirst: boolean) => {
-    if (appOperation.current) return;
-    appOperation.current = "batch";
-    setIsRunning(true);
+    const release = claimOperation();
+    if (!release) return;
+    const settled: string[] = [];
+    const markSettled = (result: BatchJobResult): BatchJobResult => ({ ...result, devices: result.devices.map((device) =>
+      settled.includes(device.udid) ? { ...device, error: null, conflict: false, verifyFirst: false, stoppedAt: null } : device) });
     try {
+      const bundle = item.options.signingMode !== "normal_install" && item.options.bundleIdMode === "custom"
+        ? item.options.customBundleId : item.ipa.bundleId;
+      if (verifyFirst && !replace) {
+        // The device may already show that the earlier attempt succeeded.
+        for (const udid of udids) {
+          if (!await api.syncHistory(udid).catch(() => null)) continue;
+          const rows = (await listHistory()).filter((row) => row.udid === udid && row.bundleId === bundle);
+          if (rows.length && rows.every((row) => row.status === "installed")) settled.push(udid);
+        }
+        const previous = installResults[item.jobId];
+        if (settled.length && previous) {
+          publish(markSettled(previous));
+          udids = udids.filter((udid) => !settled.includes(udid));
+          if (!udids.length) { notify(t("install_verified")); return; }
+        }
+      }
       if (replace || verifyFirst) {
-        const names = udids.map((id) => devices.find((device) => device.udid === id)?.name ?? id);
+        const names = await Promise.all(udids.map(async (id) => {
+          const name = devices.find((device) => device.udid === id)?.name ?? "";
+          const inventory = await api.listDeviceApps(id).catch(() => null);
+          const present = inventory?.find((app) => app.bundleId === bundle);
+          const info = present ? `${present.version} (${present.buildNumber || "?"})` : t("install_uncertain");
+          return `${name} · …${id.slice(-6)} · ${info}`;
+        }));
+        if (cancelBatch.current) return;
         const confirmed = await ask(
-          `${item.ipa.displayName} · ${names.join(", ")}
+          `${item.ipa.displayName} · ${bundle}
+${names.join("\n")}
 
 ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
           { title: t(replace ? "install_replace" : "install_retry"), kind: "warning",
@@ -673,13 +822,14 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
         );
         if (!confirmed) return;
       }
+      if (cancelBatch.current) return;
       const result = await api.retryInstallation(item.jobId, udids, replace);
-      setInstallResults((previous) => ({ ...previous, [item.jobId]: result }));
+      publish(markSettled(combineResults(result, installResults[item.jobId]?.devices ?? [])));
     } catch (error: unknown) {
       notify(String(error), "error");
     } finally {
-      appOperation.current = null;
-      setIsRunning(false);
+      setInventoryEpoch((n) => n + 1);
+      release();
     }
   };
 
@@ -706,17 +856,18 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
 
   // Active selected profile for UDID warning checks in Dock & Devices table
   // With Apple connected, installs pick or create a profile that includes the device.
-  const activeProfile = db.ascConfig ? null : db.profiles.find((p) => p.id === selectedItem?.options.profileId) ?? null;
+  const activeProfile = appleConnected && !selectedItem?.manualSigning ? null : db.profiles.find((p) => p.id === selectedItem?.options.profileId) ?? null;
 
+  const enabledQueue = useMemo(() => getEnabledQueueItems(queue), [queue]);
   const noDeviceNeededAll =
-    queue.length > 0 &&
-    queue.every(
+    enabledQueue.length > 0 &&
+    enabledQueue.every(
       (q) =>
         q.options.signingMode === "export_ipa" ||
         (q.options.signingMode === "ad_hoc_sign" && selectedDeviceUdids.length === 0)
     );
   const canRun =
-    !isRunning && updater.phase !== "installing" && queue.length > 0 &&
+    !isRunning && updater.phase !== "installing" && !pendingIpaPaths.length && enabledQueue.length > 0 &&
     (noDeviceNeededAll || selectedDeviceUdids.length > 0);
   const errorLogCount = logs.filter((l) => l.level === "error").length;
   const isDesktop = isTauri();
@@ -736,9 +887,26 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
     { id: "github", label: t("nav_github") },
   ];
 
+  const navRef = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const nav = navRef.current;
+    const place = () => {
+      const pill = nav?.querySelector<HTMLElement>(".nav-pill");
+      const button = nav?.querySelector<HTMLElement>("[aria-current=page]");
+      if (!pill) return;
+      pill.style.opacity = button ? "1" : "0";
+      if (button) { pill.style.width = `${button.offsetWidth}px`; pill.style.transform = `translateX(${button.offsetLeft}px)`; }
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    if (nav) observer.observe(nav);
+    return () => observer.disconnect();
+  }, [activeTab, lang, queue.length, devices.length]);
+
   const toastView = toast && (
     <div
-      className={`fixed top-14 right-5 z-50 px-4 py-2.5 rounded-xl text-xs font-semibold shadow-2xl backdrop-blur-md transition-all ${
+      key={toast.msg}
+      className={`anim-toast fixed top-12 right-4 z-50 max-w-md whitespace-pre-line break-words px-4 py-2.5 rounded-xl text-xs font-semibold shadow-2xl backdrop-blur-md transition-all ${
         toast.type === "error"
           ? "bg-rose-950/95 text-rose-200"
           : "bg-emerald-950/95 text-emerald-200"
@@ -749,28 +917,63 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
   );
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#0b0d12] text-[#f4f6fb] overflow-hidden select-none">
-      <div data-tauri-drag-region={isDesktop || undefined} className="grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 px-3.5 py-2">
-        <div data-tauri-drag-region={isDesktop || undefined} aria-hidden="true"
-          className={`window-drag-space self-stretch ${hasMacWindowButtons ? "min-w-20" : "min-w-4"}`} />
-        {/* Center Pill Navigation */}
-        <nav className="flex items-center gap-0.5 p-1 rounded-xl bg-[#11141c]">
+    <div className={`${revealed ? "app-reveal" : "app-hidden"} h-screen w-screen flex flex-col bg-[#0b0d12] text-[#f4f6fb] overflow-hidden select-none`}>
+      {/* Unified Slim 40px Titlebar */}
+      <header
+        data-tauri-drag-region={isDesktop || undefined}
+        className="grid h-10 shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 pr-0"
+      >
+        {/* Left Brand + Drag Gutter */}
+        <div
+          data-tauri-drag-region={isDesktop || undefined}
+          className={`flex h-full min-w-0 items-center gap-2 ${hasMacWindowButtons ? "pl-[74px]" : "pl-3"}`}
+        >
+          <div className="pointer-events-none flex shrink-0 items-center gap-2 whitespace-nowrap">
+            <img
+              src={appLogo}
+              alt=""
+              aria-hidden="true"
+              draggable={false}
+              className="h-[22px] w-[22px] shrink-0 rounded-[5px] shadow-sm shadow-black/40"
+            />
+            <span className="text-[13px] font-bold tracking-tight text-white">
+              Sign<span className="bg-gradient-to-r from-[#8b77ff] to-[#38bdf8] bg-clip-text text-transparent">Studio</span>
+            </span>
+          </div>
+          <div
+            data-tauri-drag-region={isDesktop || undefined}
+            aria-hidden="true"
+            className="window-drag-space min-w-3 flex-1 self-stretch"
+          />
+        </div>
+
+        {/* Center Compact Pill Navigation */}
+        <nav
+          ref={navRef}
+          data-tauri-drag-region="false"
+          className="relative flex items-center gap-0.5 rounded-lg bg-[#11141c] p-0.5"
+        >
+          <span aria-hidden className="nav-pill absolute inset-y-0.5 left-0 rounded-md bg-[#202534] shadow-sm" />
           {navItems.map((item) => {
             const active = activeTab === item.id;
             return (
               <button
                 key={item.id}
+                type="button"
+                data-tauri-drag-region="false"
                 onClick={() => setActiveTab(item.id)}
-                className={`px-3 py-1.5 rounded-lg text-xs flex items-center gap-1.5 transition-all cursor-pointer ${
+                aria-current={active ? "page" : undefined}
+                className={`relative flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-[11.5px] transition-colors ${
                   active
-                    ? "bg-[#202534] text-white font-semibold shadow-sm"
-                    : "text-slate-400 hover:text-slate-200 hover:bg-white/[0.04] font-medium"
+                    ? "font-semibold text-white"
+                    : "font-medium text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
                 }`}
               >
                 <span>{item.label}</span>
                 {item.badge !== undefined && (
                   <span
-                    className={`px-1.5 py-0 rounded-full text-[10px] font-semibold ${
+                    key={item.badge}
+                    className={`anim-pop rounded-full px-1.5 py-0 text-[10px] leading-4 font-semibold tabular-nums ${
                       item.accentBadge
                         ? "bg-emerald-500/15 text-emerald-300"
                         : active
@@ -786,97 +989,128 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
           })}
         </nav>
 
-        <div className="flex items-center gap-2 self-stretch">
-        <div data-tauri-drag-region={isDesktop || undefined} aria-hidden="true" className="window-drag-space min-w-4 flex-1 self-stretch" />
+        {/* Right Toolbar + Soft Rounded Pill Window Controls */}
+        <div className="flex h-full min-w-0 items-center">
+          <div
+            data-tauri-drag-region={isDesktop || undefined}
+            aria-hidden="true"
+            className="window-drag-space min-w-3 flex-1 self-stretch"
+          />
 
-        {/* Update, language and settings */}
-        <div className="flex items-center gap-2 shrink-0">
-          {updater.update && (
+          <div className={`flex shrink-0 items-center gap-1 ${isDesktop && !hasMacWindowButtons ? "pr-1" : "pr-3"}`}>
+            {updater.update && (
+              <button
+                type="button"
+                data-tauri-drag-region="false"
+                onClick={() => setUpdateDialogOpen(true)}
+                aria-label={t("update_details")}
+                title={t("update_details")}
+                className={`flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-[11px] font-semibold tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-indigo-400 ${
+                  updater.phase === "ready"
+                    ? "bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                    : "bg-indigo-500/15 text-indigo-200 hover:bg-indigo-500/25"
+                }`}
+              >
+                {updater.phase === "downloading" || updater.phase === "verifying" || updater.phase === "installing" ? (
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                ) : updater.phase === "ready" ? (
+                  <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                ) : (
+                  <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                )}
+                v{updater.update.version}
+              </button>
+            )}
+            {platformInfo && (
+              <button
+                type="button"
+                data-tauri-drag-region="false"
+                aria-haspopup="dialog"
+                disabled={isRunning}
+                onClick={() => setAppleDialogOpen(true)}
+                title={t("asc_title")}
+                className={`flex h-7 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[11px] font-semibold transition-colors disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-indigo-400 ${
+                  db.credentialMigrationPending
+                    ? "bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                    : appleConnected
+                    ? "bg-[#11141c] text-slate-300 hover:bg-[#181c27] hover:text-white"
+                    : "bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30"
+                }`}
+              >
+                {appleConnected && !db.credentialMigrationPending
+                  ? <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                  : <Cloud className="h-3.5 w-3.5" aria-hidden="true" />}
+                {db.appleId?.email ?? t(db.ascConfig ? "apple_connected" : "apple_connect")}
+              </button>
+            )}
+            <div
+              data-tauri-drag-region="false"
+              className="inline-flex h-7 items-center rounded-lg bg-[#11141c] p-0.5"
+            >
+              <button
+                type="button"
+                data-tauri-drag-region="false"
+                onClick={() => setLang("vi")}
+                className={`h-6 cursor-pointer rounded-md px-1.5 text-[10.5px] font-bold transition-all ${
+                  lang === "vi"
+                    ? "bg-indigo-500/28 text-indigo-100"
+                    : "text-slate-500 hover:text-slate-300"
+                }`}
+              >
+                VI
+              </button>
+              <button
+                type="button"
+                data-tauri-drag-region="false"
+                onClick={() => setLang("en")}
+                className={`h-6 cursor-pointer rounded-md px-1.5 text-[10.5px] font-bold transition-all ${
+                  lang === "en"
+                    ? "bg-indigo-500/28 text-indigo-100"
+                    : "text-slate-500 hover:text-slate-300"
+                }`}
+              >
+                EN
+              </button>
+            </div>
+
             <button
               type="button"
-              onClick={() => setUpdateDialogOpen(true)}
-              aria-label={t("update_details")}
-              title={t("update_details")}
-              className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-indigo-400 ${updater.phase === "ready"
-                ? "bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
-                : "bg-indigo-500/15 text-indigo-200 hover:bg-indigo-500/25"}`}
-            >
-              {updater.phase === "downloading" || updater.phase === "verifying" || updater.phase === "installing" ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-              ) : updater.phase === "ready" ? (
-                <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-              ) : (
-                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-              )}
-              v{updater.update.version}
-            </button>
-          )}
-          {platformInfo && (
-            <button
-              type="button"
-              aria-haspopup="dialog"
-              onClick={() => setAppleDialogOpen(true)}
-              title={t("asc_title")}
-              className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-indigo-400 ${
-                db.credentialMigrationPending
-                  ? "bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
-                  : db.ascConfig
-                  ? "bg-[#11141c] text-slate-300 hover:bg-[#181c27] hover:text-white"
-                  : "bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30"
+              data-tauri-drag-region="false"
+              onClick={() => setActiveTab("settings")}
+              title={t("nav_settings")}
+              aria-label={t("nav_settings")}
+              className={`flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg transition-colors ${
+                activeTab === "settings"
+                  ? "bg-[#202534] text-white"
+                  : "text-slate-400 hover:bg-[#181c27] hover:text-white"
               }`}
             >
-              {db.ascConfig && !db.credentialMigrationPending
-                ? <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-                : <Cloud className="h-3.5 w-3.5" aria-hidden="true" />}
-              {t(db.ascConfig ? "apple_connected" : "apple_connect")}
-            </button>
-          )}
-          <div className="inline-flex items-center p-0.5 rounded-lg bg-[#11141c]">
-            <button
-              onClick={() => setLang("vi")}
-              className={`px-2 py-1 rounded-md text-[10.5px] font-bold transition-all cursor-pointer ${
-                lang === "vi"
-                  ? "bg-indigo-500/28 text-indigo-100"
-                  : "text-slate-500 hover:text-slate-300"
-              }`}
-            >
-              VI
-            </button>
-            <button
-              onClick={() => setLang("en")}
-              className={`px-2 py-1 rounded-md text-[10.5px] font-bold transition-all cursor-pointer ${
-                lang === "en"
-                  ? "bg-indigo-500/28 text-indigo-100"
-                  : "text-slate-500 hover:text-slate-300"
-              }`}
-            >
-              EN
+              <Settings className="h-3.5 w-3.5" />
             </button>
           </div>
-
-          <button
-            onClick={() => setActiveTab("settings")}
-            title={t("nav_settings")}
-            className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
-              activeTab === "settings"
-                ? "bg-[#202534] text-white"
-                : "bg-[#11141c] text-slate-400 hover:text-white hover:bg-[#181c27]"
-            }`}
-          >
-            <Settings className="w-4 h-4" />
-          </button>
+          {isDesktop && !hasMacWindowButtons && (
+            <WindowControls roundedFrame={desktopOs === "linux"} onError={(error) => notify(error, "error")} />
+          )}
         </div>
-        {isDesktop && !hasMacWindowButtons && (
-          <WindowControls windowsStyle={desktopOs === "windows"} roundedFrame={desktopOs === "linux"} onError={(error) => notify(error, "error")} />
-        )}
-        </div>
-      </div>
+      </header>
 
       {/* ==================== MAIN WORKSPACE ==================== */}
       <main className="flex-1 min-h-0 overflow-hidden relative">
+        <div key={activeTab} className="anim-page h-full">
         {activeTab === "signer" && (
           <SignerPage
             queue={queue}
+            pendingIpaPaths={pendingIpaPaths}
+            importReport={ipaImportReport}
+            onDismissImportReport={() => setIpaImportReport(null)}
+            onDismissJobDuplicates={dismissJobDuplicateNotice}
+            onSwitchVariant={switchQueuedIpa}
+            onRemoveVariant={removeQueuedVariant}
+            onToggleJobEnabled={handleToggleJobEnabled}
+            onSetAllJobsEnabled={handleSetAllJobsEnabled}
+            onSelectNeededJobs={handleSelectNeededJobs}
+            deviceApps={activeDeviceApps}
+            teamId={teamId}
             selectedJobId={selectedJobId}
             onSelectJob={setSelectedJobId}
             onAddIpas={handleAddIpas}
@@ -892,15 +1126,51 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
             onRefreshFrameworks={refreshVault}
             onNotify={notify}
             readiness={{
-              ...readiness, guidance, devices, selectedDevices, os: desktopOs, hasAppleConfig: !!db.ascConfig,
+              ...readiness, guidance, devices, pendingDevices, selectedDevices, os: desktopOs, hasAppleConfig: appleConnected,
+              signingIdentity: selectedItem?.manualSigning || !appleConnected
+                ? [t("guide_use_existing"), activeProfile?.teamId].filter(Boolean).join(" · ")
+                : db.appleId ? "Apple ID · " + db.appleId.teamId : ".p8 · " + (db.ascConfig?.teamId || db.ascConfig?.keyId || ""),
+              freeTeam: !selectedItem?.manualSigning && isPersonalTeam(db.appleId),
+              onKeepNotifications: (enabled) => {
+                if (!selectedItem) return;
+                localStorage.setItem(keepNotificationsKey, String(enabled));
+                handleUpdateOptions(selectedItem.jobId, notificationOptions(selectedItem, enabled));
+              },
+              signsWithAppleId: !!db.appleId && !selectedItem?.manualSigning, renewalDue: !!selectedItem && renewalDue(selectedItem), onConnectApple: () => setAppleDialogOpen(true),
               scanning: scanningDevices, deviceService,
               result: selectedItem ? installResults[selectedItem.jobId] : undefined,
               progress: selectedItem ? installProgress[selectedItem.jobId] : undefined,
               busy: isRunning || updater.phase === "installing",
               canRun: !!selectedItem && !isRunning && updater.phase !== "installing" && !appOperation.current,
-              onToggleDevice: handleToggleDevice, onScan: refreshDevices, onRefreshVault: refreshVault,
+              onToggleDevice: handleToggleDevice,
+              onScan: async () => {
+                const scan = await refreshDevices();
+                setInventoryEpoch((n) => n + 1);
+                return scan;
+              },
+              onRefreshVault: refreshVault,
               onPatchOptions: (patch) => { if (selectedItem) handleUpdateOptions(selectedItem.jobId, patch); },
               onRun: () => handleRunBatch(selectedItem ?? undefined),
+              onPrepareCopy: async (udid) => {
+                if (!selectedItem || appOperation.current) return;
+                try {
+                  const used = new Set((await api.listDeviceApps(udid)).map((app) => app.bundleId.toLowerCase()));
+                  const copy = alternateId(selectedItem.ipa.bundleId, db.appleId?.teamId, used);
+                  if (!copy || appOperation.current) return;
+                  const { id } = copy;
+                  const device = devices.find((entry) => entry.udid === udid);
+                  if (!device) { notify(t("guide_connect_usb"), "error"); return; }
+                  const name = selectedItem.options.customDisplayName || `${selectedItem.ipa.displayName} ${copy.number}`;
+                  if (!await ask(`${t("install_clone_confirm")}\n\n${name}\n${id}`, { title: device.name, okLabel: t("install_continue"), cancelLabel: t("cancel") })) return;
+                  if (appOperation.current) return;
+                  setSelectedDeviceUdids([udid]);
+                  const options: SigningOptions = { ...selectedItem.options, signingMode: "certificate_sign",
+                    bundleIdMode: "custom", customBundleId: id, customDisplayName: name, keepNotifications: false,
+                    certId: null, profileId: null, keychainIdentity: null };
+                  handleUpdateOptions(selectedItem.jobId, options);
+                  if (appleConnected) await handleRunBatch({ ...selectedItem, manualSigning: false, options }, [device]);
+                } catch (error) { notify(String(error), "error"); }
+              },
               onRetry: (udids, replace, verifyFirst) => selectedItem
                 ? handleRetryInstallation(selectedItem, udids, replace, verifyFirst) : Promise.resolve(),
               onError: (message) => notify(message, "error"),
@@ -911,7 +1181,6 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
 
         {activeTab === "github" && (
           <GithubBuilderPage
-            githubToken={db.githubToken}
             queueIpas={queue.map((item) => item.ipa)}
             buildsDir={platformInfo?.buildsDir ?? ""}
             onAddBuiltIpaToQueue={handleAddBuiltIpa}
@@ -922,10 +1191,35 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
         {activeTab === "devices" && (
           <DevicesPage
             devices={devices}
+            pendingDevices={pendingDevices}
             activeProfile={activeProfile}
             selectedDeviceUdids={selectedDeviceUdids}
             onToggleDevice={handleToggleDevice}
             onRefreshDevices={refreshDevices}
+            appleId={db.appleId}
+            claim={claimOperation}
+            reconnect={reconnectApple}
+            busy={isRunning}
+            onRestore={async (id) => {
+              if (appOperation.current) throw new Error(t("install_paused"));
+              const job = await restoreInstall(id);
+              const ipa = await api.inspectIpa(job.ipaPath);
+              if (appOperation.current) throw new Error(t("install_paused"));
+              const duplicate = queueRef.current.find(item => item.ipa.bundleId === ipa.bundleId);
+              if (duplicate) {
+                setSelectedJobId(duplicate.jobId);
+                setActiveTab("signer");
+                throw new Error(t("install_duplicate_id"));
+              }
+              const source = (await listHistory()).find(row => row.id === id)?.source;
+              const item: QueueItem = { jobId: job.jobId, ipa, options: job.options,
+                manualSigning: !["Apple ID", "apple_api"].includes(source ?? ""), status: "queued", stage: "ready",
+                percent: 0, message: t("ready"), outputIpa: null };
+              setQueue(previous => [...previous, item]);
+              setSelectedDeviceUdids(job.deviceUdids.filter(udid => devices.some(d => d.udid === udid)));
+              setSelectedJobId(item.jobId);
+              setActiveTab("signer");
+            }}
             onNotify={notify}
           />
         )}
@@ -933,7 +1227,6 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
         {activeTab === "settings" && (
           <SettingsPage
             presets={db.presets}
-            githubToken={db.githubToken}
             autoCleanupAfterInstall={db.autoCleanupAfterInstall}
             platformInfo={platformInfo}
             updater={updater}
@@ -944,12 +1237,16 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
           />
         )}
 
+        </div>
+
         {/* Drag-and-drop overlay */}
         {isDraggingOver && (
-          <div className="absolute inset-3 z-40 rounded-2xl bg-indigo-950/85 backdrop-blur-md flex flex-col items-center justify-center pointer-events-none shadow-2xl">
-            <Sparkles className="w-10 h-10 text-indigo-300 mb-2" />
+          <div className="anim-pop absolute inset-3 z-40 rounded-2xl border-2 border-dashed border-indigo-400/60 bg-indigo-950/85 backdrop-blur-md flex flex-col items-center justify-center pointer-events-none shadow-2xl shadow-indigo-500/20">
+            <div className="drop-float mb-3 grid size-14 place-items-center rounded-2xl bg-indigo-500/25 ring-1 ring-indigo-300/35 shadow-lg shadow-indigo-500/25">
+              <Sparkles className="w-7 h-7 text-indigo-200" />
+            </div>
             <p className="text-sm font-bold text-white">{t("drop_anywhere_title")}</p>
-            <p className="text-xs text-indigo-200 mt-1">{t("drop_anywhere_desc")}</p>
+            <p className="text-xs text-indigo-200/90 mt-1">{t("drop_anywhere_desc")}</p>
           </div>
         )}
 
@@ -961,6 +1258,7 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
         {/* Adaptive Multi-Device Selector (1–3 inline chips; 4–10+ clean slide-up popover) */}
         {activeTab !== "signer" ? <DeviceDockPicker
           devices={devices}
+          pending={pendingDevices}
           selectedUdids={selectedDeviceUdids}
           activeProfile={activeProfile}
           disabled={isRunning}
@@ -992,12 +1290,16 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
             )}
           </button>
 
+          {isRunning && <button type="button" disabled={stopping}
+            className="rounded-lg bg-[#282e40] px-3 py-2 text-xs text-slate-200 disabled:opacity-50"
+            onClick={() => { cancelBatch.current = true; setStopping(true); }}>{t("install_stop")}</button>}
+
           {(activeTab !== "signer" || queue.length > 1) && <button
             disabled={!canRun}
             onClick={() => void handleRunBatch()}
             className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all ${
               canRun
-                ? "bg-gradient-to-r from-[#7c6cff] via-[#5b7cfa] to-[#38bdf8] hover:brightness-110 text-white shadow-lg shadow-indigo-500/30 cursor-pointer"
+                ? "cta-sheen bg-gradient-to-r from-[#7c6cff] via-[#5b7cfa] to-[#38bdf8] hover:brightness-110 text-white shadow-lg shadow-indigo-500/30 cursor-pointer"
                 : "bg-[#202534] text-slate-500 cursor-not-allowed"
             }`}
           >
@@ -1006,17 +1308,27 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 {t("processing_batch")}
               </>
+            ) : enabledQueue.length === 0 ? (
+              <>
+                <Play className="w-3.5 h-3.5" />
+                {t("guide_select_ipa_to_run")}
+              </>
             ) : activeTab === "signer" ? (
-              <><Play className="w-3.5 h-3.5" /> {t("guide_run_queue")} · {queue.length} IPA</>
+              <>
+                <Play className="w-3.5 h-3.5" />{" "}
+                {enabledQueue.length < queue.length
+                  ? `${t("guide_run_selected")} · ${enabledQueue.length}/${queue.length} IPA`
+                  : `${t("guide_run_queue")} · ${queue.length} IPA`}
+              </>
             ) : noDeviceNeededAll ? (
               <>
                 <Download className="w-3.5 h-3.5" />
-                {t("btn_sign_export")} {queue.length} IPA
+                {t("btn_sign_export")} {enabledQueue.length} IPA
               </>
             ) : (
               <>
                 <Play className="w-3.5 h-3.5 fill-current" />
-                {t("btn_sign_install")} {queue.length} IPA → {selectedDeviceUdids.length}{" "}
+                {t("btn_sign_install")} {enabledQueue.length} IPA → {selectedDeviceUdids.length}{" "}
                 {t("btn_devices_unit")}
               </>
             )}
@@ -1029,15 +1341,31 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
           certificates={allCertificates}
           profiles={db.profiles}
           ascConfig={db.ascConfig}
+          appleId={db.appleId}
+          sessionExpired={appleSessionExpired}
+          onSessionRenewed={() => {
+            setAppleSessionExpired(false);
+            if (sessionAnswer.current) {
+              setAppleDialogOpen(false);
+              sessionAnswer.current(true);
+              sessionAnswer.current = null;
+            }
+          }}
           credentialMigrationPending={db.credentialMigrationPending}
           connectedDevices={devices}
           onRefreshVault={refreshVault}
           onNotify={notify}
-          onClose={() => setAppleDialogOpen(false)}
+          onClose={() => {
+            sessionAnswer.current?.(false);
+            sessionAnswer.current = null;
+            setAppleDialogOpen(false);
+          }}
         >
           {toastView}
         </AppleAccountDialog>
       )}
+
+      <AppleIdPrompt />
 
       {updateDialogOpen && updater.update && (
         <AppUpdateDialog

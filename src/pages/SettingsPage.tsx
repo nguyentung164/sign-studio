@@ -1,10 +1,9 @@
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 import {
   Bookmark,
   Cpu,
   FolderOpen,
   HardDrive,
-  Key,
   Languages,
   Loader2,
   Plus,
@@ -12,7 +11,7 @@ import {
   Settings,
   Trash2,
 } from "lucide-react";
-import { TonalPasswordInput, TonalSwitch } from "../components/FormControls";
+import { TonalSwitch } from "../components/FormControls";
 import { api, formatBytes, pickFiles } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import type { AppUpdaterState } from "../lib/updater";
@@ -20,19 +19,17 @@ import type { AppPreset, PlatformInfo } from "../types";
 
 interface SettingsPageProps {
   presets: AppPreset[];
-  githubToken: string | null;
   autoCleanupAfterInstall: boolean;
   platformInfo: PlatformInfo | null;
   updater: AppUpdaterState;
   onCheckForUpdate: () => Promise<void>;
   onOpenUpdateDetails: () => void;
-  onRefreshAll: () => Promise<void>;
+  onRefreshAll: () => Promise<unknown>;
   onNotify: (msg: string, type?: "success" | "error") => void;
 }
 
 export const SettingsPage: React.FC<SettingsPageProps> = ({
   presets,
-  githubToken,
   autoCleanupAfterInstall,
   platformInfo,
   updater,
@@ -42,7 +39,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onNotify,
 }) => {
   const { lang, setLang, t } = useI18n();
-  const [tokenInput, setTokenInput] = useState(githubToken ?? "");
   const [clearingCache, setClearingCache] = useState(false);
 
   const totalCacheBytes =
@@ -80,12 +76,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       setClearingCache(false);
     }
   };
-
-  useEffect(() => {
-    if (githubToken) {
-      setTokenInput((prev) => prev || githubToken);
-    }
-  }, [githubToken]);
 
   const handleImportFramework = async () => {
     const files = await pickFiles({
@@ -128,16 +118,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   };
 
-  const handleSaveToken = async () => {
-    await api.saveGithubToken(tokenInput.trim() || null);
-    await onRefreshAll();
-    onNotify(lang === "vi" ? "Đã lưu GitHub Token!" : "Saved GitHub token!", "success");
-  };
-
   return (
     <div className="h-full overflow-y-auto px-3.5 pb-3">
       <div className="rounded-[18px] bg-[#11141c] p-5 min-h-full">
-        <div className="max-w-5xl mx-auto space-y-5">
+        <div className="stagger max-w-5xl mx-auto space-y-5">
           <div>
             <h1 className="text-base font-bold text-white flex items-center gap-2">
               <Settings className="w-4.5 h-4.5 text-slate-300" />
@@ -350,29 +334,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               ) : (
                 <span className="text-xs text-slate-500">{t("set_fw_empty")}</span>
               )}
-            </div>
-          </div>
-
-          {/* GitHub Token */}
-          <div className="p-4 rounded-2xl bg-[#181c27] space-y-3">
-            <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-2">
-              <Key className="w-4 h-4 text-amber-400" />
-              {t("set_gh_token_title")}
-            </h2>
-            <div className="flex gap-2">
-              <TonalPasswordInput
-                value={tokenInput}
-                onChange={setTokenInput}
-                placeholder={t("set_gh_token_ph")}
-                className="flex-1"
-                inputClassName="font-mono"
-              />
-              <button
-                onClick={handleSaveToken}
-                className="px-4 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-semibold cursor-pointer"
-              >
-                {t("save")}
-              </button>
             </div>
           </div>
 

@@ -7,7 +7,7 @@ use idevice::installation_proxy::InstallationProxyClient;
 use idevice::lockdown::LockdownClient;
 use idevice::provider::{IdeviceProvider, UsbmuxdProvider};
 use idevice::syslog_relay::SyslogRelayClient;
-use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection};
+use idevice::usbmuxd::{UsbmuxdAddr, UsbmuxdConnection};
 use idevice::IdeviceService;
 use std::collections::HashMap;
 use std::path::Path;
@@ -28,7 +28,21 @@ struct InstallConfirmationTimeout {
 }
 
 pub fn installation_outcome_uncertain(error: &anyhow::Error) -> bool {
-    error.is::<InstallConfirmationTimeout>()
+    error.is::<InstallConfirmationTimeout>() || error.is::<UnconfirmedInstall>()
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("iOS did not confirm the result. Check the device before retrying. {0}")]
+struct UnconfirmedInstall(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct RejectedInstall(String);
+
+fn connection_lost(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    ["connection", "disconnect", "broken pipe", "eof", "end of file", "timed out", "socket", "failed to fill whole buffer", "device was removed", "transport error"]
+        .iter().any(|term| lower.contains(term))
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -52,16 +66,12 @@ pub async fn scan_devices() -> DeviceScan {
     let usb_service_available = matches!(&usb, Ok(Ok(_)));
     if let Ok(Ok(devs)) = usb {
         let results = stream::iter(devs).map(|dev| async move {
-            let connection = match &dev.connection_type {
-                Connection::Usb => "USB".to_owned(),
-                Connection::Network(_) => "Wi-Fi".to_owned(),
-                Connection::Unknown(name) => name.clone(),
-            };
+            let connection = crate::watch::connection_name(&dev.connection_type);
             let provider = dev.to_provider(UsbmuxdAddr::default(), "SignStudio");
-            let (name, model, ios_version, paired) = timeout(Duration::from_secs(4), query_lockdown_info(&provider))
-                .await.unwrap_or_else(|_| ("iOS Device".into(), String::new(), String::new(), false));
+            let (name, model, ios_version, paired, free_bytes) = timeout(Duration::from_secs(4), query_lockdown_info(&provider, &|_| {}))
+                .await.unwrap_or_else(|_| ("iOS Device".into(), String::new(), String::new(), false, None));
             DeviceInfo { udid: dev.udid, name, model, ios_version, connection,
-                transport: "usbmuxd".into(), battery_level: None, paired }
+                transport: "usbmuxd".into(), battery_level: None, paired, free_bytes }
         }).buffer_unordered(6).collect::<Vec<_>>().await;
         for item in results {
             map.entry(item.udid.clone()).and_modify(|old| {
@@ -90,17 +100,29 @@ pub async fn scan_devices() -> DeviceScan {
     DeviceScan { devices, usb_service_available }
 }
 
-async fn query_lockdown_info(provider: &UsbmuxdProvider) -> (String, String, String, bool) {
+/// What happens between plugging a device in and being able to use it.
+#[derive(Debug, Clone, Copy, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Step { Connecting, Trust, Details }
+
+pub async fn query_lockdown_info(
+    provider: &UsbmuxdProvider,
+    step: &(dyn Fn(Step) + Send + Sync),
+) -> (String, String, String, bool, Option<u64>) {
+    step(Step::Connecting);
     let mut name = "iOS Device".to_string();
     let mut model = String::new();
     let mut ios = String::new();
     let mut paired = false;
+    let mut free_bytes = None;
 
     if let Ok(mut lc) = LockdownClient::connect(provider).await {
+        step(Step::Trust);
         // Public device properties alone do not prove that this computer is trusted.
         if let Ok(pairing) = provider.get_pairing_file().await {
             paired = lc.start_session(&pairing).await.is_ok();
         }
+        step(Step::Details);
         if let Ok(v) = lc.get_value(Some("DeviceName"), None).await {
             if let Some(s) = v.as_string() {
                 name = s.to_string();
@@ -116,8 +138,12 @@ async fn query_lockdown_info(provider: &UsbmuxdProvider) -> (String, String, Str
                 ios = s.to_string();
             }
         }
+        if paired {
+            free_bytes = timeout(Duration::from_millis(500), lc.get_value(Some("TotalDataAvailable"), Some("com.apple.disk_usage")))
+                .await.ok().and_then(Result::ok).and_then(|v| v.as_unsigned_integer());
+        }
     }
-    (name, model, ios, paired)
+    (name, model, ios, paired, free_bytes)
 }
 
 #[cfg(target_os = "macos")]
@@ -226,7 +252,7 @@ async fn list_macos_devicectl_devices() -> Result<Vec<DeviceInfo>> {
                 connection,
                 transport: "devicectl".to_string(),
                 battery_level: None,
-                paired: true,
+                paired: true, free_bytes: None,
             });
         }
     }
@@ -295,7 +321,7 @@ pub async fn install_to_device(
                         log,
                         progress,
                     )
-                    .await;
+                    .await.map_err(|e| anyhow!("The previous app was removed, but reinstallation failed: {e}"));
                 }
             }
             Err(first_err)
@@ -323,12 +349,12 @@ async fn install_to_device_once(
         match install_via_usbmuxd(&provider, ipa_path, upload_chunk_mb, log, progress).await {
             Ok(()) => return Ok(()),
             Err(e) => {
-                if e.is::<InstallConfirmationTimeout>() {
+                if installation_outcome_uncertain(&e) {
                     return Err(e);
                 }
                 let msg = e.to_string();
-                if is_deterministic_ios_install_error(&msg) {
-                    return Err(anyhow!(format_friendly_install_error(&msg)));
+                if is_deterministic_ios_install_error(&msg) || e.is::<RejectedInstall>() {
+                    return Err(e);
                 }
                 #[cfg(target_os = "macos")]
                 log(&format!("usbmuxd install attempt failed ({}), checking fallback...", msg));
@@ -392,6 +418,7 @@ async fn install_to_device_once(
             if message.contains("timed out") || message.contains("time limit exceeded") {
                 return Err(InstallConfirmationTimeout { seconds: INSTALL_TIMEOUT.as_secs() }.into());
             }
+            if connection_lost(&raw_err) { return Err(UnconfirmedInstall(raw_err).into()); }
             return Err(anyhow!(format_friendly_install_error(&raw_err)));
         }
         log("Installed successfully via CoreDevice!");
@@ -426,13 +453,13 @@ fn is_deterministic_ios_install_error(msg: &str) -> bool {
 fn format_friendly_install_error(raw: &str) -> String {
     if raw.contains("MismatchedApplicationIdentifierEntitlement") {
         return format!(
-            "Conflict with existing app on device (MismatchedApplicationIdentifierEntitlement): An older version signed with a different Profile/Apple ID is already installed. Delete the old app on the iPhone/iPad first, then install again. | Detail: {}",
+            "Conflict with existing app on device (MismatchedApplicationIdentifierEntitlement): An older version signed with a different Profile/Apple ID is already installed. Select the original signing team or install a separate copy with a new Bundle ID. Removing the existing app can erase its data. | Detail: {}",
             raw
         );
     }
     if raw.contains("DeviceNotProvisioned") || raw.contains("not in provisioning profile") {
         return format!(
-            "Device UDID is not included in the selected Provisioning Profile. Register this device on Apple Developer and regenerate the .mobileprovision. | Detail: {}",
+            "Device UDID is not included in the selected Provisioning Profile. Run Sign & Install again with the correct team to renew the profile for this device. | Detail: {}",
             raw
         );
     }
@@ -441,6 +468,17 @@ fn format_friendly_install_error(raw: &str) -> String {
             "iOS rejected the code signature (ApplicationVerificationFailed). Verify that your Certificate & Profile match and are not revoked/expired. | Detail: {}",
             raw
         );
+    }
+    let lower = raw.to_ascii_lowercase();
+    for (codes, help) in [
+        (&["maximum number of apps", "maximum number of installed apps", "maximum number of applications", "0xe8008029"][..], "Free app limit reached. Check installed apps before adding another."),
+        (&["nospace", "no space left", "insufficientstorage", "disk full", "not enough space"], "Free up storage on the device, then retry."),
+        (&["deviceislocked", "passwordprotected", "device locked"], "Unlock the device and trust this computer, then retry."),
+        (&["installprohibited", "installationprohibited", "mdmrestriction"], "Installation is restricted by device policy. Contact the administrator."),
+        (&["incorrectarchitecture", "minimumosversion", "devicetypenotsupported"], "Use a build compatible with this device and iOS version."),
+        (&["appexbundleidnotprefixed", "bundleidentifiermismatch", "invalidentitlements"], "Check each extension's Bundle ID, profile and entitlements."),
+    ] {
+        if codes.iter().any(|s| lower.contains(s)) { return format!("{help} | {raw}"); }
     }
     format!("Install failed: {}", raw)
 }
@@ -479,7 +517,11 @@ async fn install_via_usbmuxd(
             .map_err(|_| InstallConfirmationTimeout {
                 seconds: INSTALL_TIMEOUT.as_secs(),
             })?
-            .map_err(|e| anyhow!("iOS installation failed: {}", e))
+            .map_err(|e| {
+                let raw = e.to_string();
+                if connection_lost(&raw) { anyhow::Error::new(UnconfirmedInstall(raw)) }
+                else { anyhow::Error::new(RejectedInstall(format_friendly_install_error(&raw))) }
+            })
     }
     .await;
 
@@ -586,6 +628,11 @@ async fn upload_ipa_via_afc(
     Ok(())
 }
 
+/// iOS does not say whether a team is free. It only reports the signing certificate and team.
+fn is_development_signer(identity: &str) -> bool {
+    identity.starts_with("iPhone Developer") || identity.starts_with("Apple Development")
+}
+
 pub async fn list_installed_apps(udid: &str) -> Result<Vec<InstalledAppInfo>> {
     // Try usbmuxd first
     if let Ok(mut mux) = UsbmuxdConnection::default().await {
@@ -609,7 +656,14 @@ pub async fn list_installed_apps(udid: &str) -> Result<Vec<InstalledAppInfo>> {
                             .and_then(|v| v.as_string())
                             .unwrap_or("")
                             .to_string();
+                        let rights = dict.and_then(|d| d.get("Entitlements")).and_then(|v| v.as_dictionary());
+                        let entitlement = |key: &str| rights.and_then(|d| d.get(key)).and_then(|v| v.as_string()).map(str::to_owned);
                         out.push(InstalledAppInfo {
+                            build_number: dict.and_then(|d| d.get("CFBundleVersion")).and_then(|v| v.as_string()).unwrap_or_default().into(),
+                            team_id: entitlement("com.apple.developer.team-identifier"),
+                            application_identifier: entitlement("application-identifier"),
+                            developer_signed: dict.and_then(|d| d.get("SignerIdentity")).and_then(|v| v.as_string())
+                                .map(is_development_signer),
                             bundle_id,
                             name,
                             version,
@@ -673,11 +727,14 @@ pub async fn list_installed_apps(udid: &str) -> Result<Vec<InstalledAppInfo>> {
                         .unwrap_or(&bundle_id)
                         .to_string();
                     let version = app
-                        .get("bundleVersion")
+                        .get("shortBundleVersion").or_else(|| app.get("bundleVersion"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
                     out.push(InstalledAppInfo {
+                        build_number: app.get("bundleVersion").and_then(|v| v.as_str()).unwrap_or_default().into(),
+                        team_id: app.get("teamIdentifier").and_then(|v| v.as_str()).map(str::to_owned),
+                        application_identifier: None, developer_signed: None,
                         bundle_id,
                         name,
                         version,
@@ -698,9 +755,7 @@ pub async fn uninstall_app(udid: &str, bundle_id: &str) -> Result<()> {
         if let Ok(dev) = mux.get_device(udid).await {
             let provider = dev.to_provider(UsbmuxdAddr::default(), "SignStudio");
             if let Ok(mut inst) = InstallationProxyClient::connect(&provider).await {
-                if inst.uninstall(bundle_id, None).await.is_ok() {
-                    return Ok(());
-                }
+                return inst.uninstall(bundle_id, None).await.map_err(|e| anyhow!("Uninstall failed: {e}"));
             }
         }
     }
@@ -755,4 +810,43 @@ pub async fn capture_device_syslog(udid: &str, max_lines: usize) -> Result<Vec<S
         }
     }
     Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_development_certificates_count_toward_the_free_limit() {
+        assert!(is_development_signer("iPhone Developer: a@example.invalid (ABC)"));
+        assert!(is_development_signer("Apple Development: a@example.invalid (ABC)"));
+        assert!(!is_development_signer("Apple Distribution: Example (ABC)"));
+        assert!(!is_development_signer("Apple iPhone OS Application Signing"));
+    }
+
+    #[test]
+    fn lost_connections_are_uncertain_but_ios_rejections_are_not() {
+        for message in ["Broken pipe (os error 32)", "device was removed", "operation timed out"] {
+            assert!(connection_lost(message), "{message}");
+        }
+        for message in ["ApplicationVerificationFailed", "MismatchedApplicationIdentifierEntitlement", "MinimumOSVersion"] {
+            assert!(!connection_lost(message), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "Reads app metadata from a connected, trusted device"]
+    async fn connected_device_reports_the_fields_used_for_updates_and_limits() {
+        let scan = scan_devices().await;
+        assert!(scan.devices.iter().any(|device| device.paired), "Connect and trust a device first.");
+        for device in scan.devices.iter().filter(|device| device.paired) {
+            let apps = list_installed_apps(&device.udid).await.unwrap();
+            assert!(device.free_bytes.is_some() && !apps.is_empty());
+            assert!(apps.iter().all(|app| !app.build_number.is_empty() && app.developer_signed.is_some()));
+            let signed: Vec<_> = apps.iter().filter(|app| app.developer_signed == Some(true)).collect();
+            assert!(signed.iter().all(|app| app.team_id.is_some()));
+            let teams: std::collections::HashSet<_> = signed.iter().map(|app| &app.team_id).collect();
+            println!("{}: {} apps, {} development-signed by {} teams", device.model, apps.len(), signed.len(), teams.len());
+        }
+    }
 }

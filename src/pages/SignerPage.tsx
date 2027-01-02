@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Bookmark,
   CheckCheck,
+  ChevronDown,
   Cpu,
   Download,
   FilePlus2,
@@ -22,13 +23,30 @@ import {
   TonalSlider,
   TonalSwitch,
 } from "../components/FormControls";
+import { IpaImportFeedback } from "../components/IpaImportFeedback";
 import { SigningReadiness, type SigningReadinessProps } from "../components/SigningReadiness";
-import { api, formatBytes, pickFiles } from "../lib/api";
+import { api, formatBytes, ipaFileName, pickFiles } from "../lib/api";
+import { explainError } from "../lib/explainError";
+import { usesTeamId } from "../lib/installPlan";
+import {
+  extractEmbeddedTweaks,
+  getDeviceAppStatus,
+  getEnabledQueueItems,
+  getQueueVariants,
+  hasNotificationExtension,
+  isQueueItemEnabled,
+  isStatusNeedingInstall,
+  normalizeIpaPath,
+} from "../lib/ipaQueue";
 import { useI18n } from "../lib/i18n";
+import { loadsInExtensions } from "../types";
 import type {
   AppPreset,
   BundleIdMode,
   HookFramework,
+  InstalledAppInfo,
+  IpaImportReport,
+  IpaInfo,
   QueueItem,
   SigningMode,
   SigningOptions,
@@ -38,6 +56,17 @@ import type {
 
 interface SignerPageProps {
   queue: QueueItem[];
+  pendingIpaPaths: string[];
+  importReport: IpaImportReport | null;
+  onDismissImportReport: () => void;
+  onDismissJobDuplicates: (jobId: string) => void;
+  onSwitchVariant: (jobId: string, ipa: IpaInfo) => boolean;
+  onRemoveVariant: (jobId: string, path: string) => void;
+  onToggleJobEnabled: (jobId: string) => void;
+  onSetAllJobsEnabled: (enabled: boolean) => void;
+  onSelectNeededJobs: () => void;
+  deviceApps: InstalledAppInfo[] | undefined;
+  teamId: string | undefined;
   selectedJobId: string | null;
   onSelectJob: (id: string) => void;
   onAddIpas: (paths: string[]) => Promise<void>;
@@ -51,7 +80,7 @@ interface SignerPageProps {
   cachedFrameworks: string[];
   isRunning: boolean;
   readiness: SigningReadinessProps;
-  onRefreshFrameworks: () => Promise<void>;
+  onRefreshFrameworks: () => Promise<unknown>;
   onNotify: (msg: string, type?: "success" | "error") => void;
   onSavePreset: (name: string, matchBundleId: string, options: SigningOptions) => Promise<void>;
 }
@@ -65,6 +94,17 @@ const segment = (active: boolean) =>
 
 export const SignerPage: React.FC<SignerPageProps> = ({
   queue,
+  pendingIpaPaths,
+  importReport,
+  onDismissImportReport,
+  onDismissJobDuplicates,
+  onSwitchVariant,
+  onRemoveVariant,
+  onToggleJobEnabled,
+  onSetAllJobsEnabled,
+  onSelectNeededJobs,
+  deviceApps,
+  teamId,
   selectedJobId,
   onSelectJob,
   onAddIpas,
@@ -88,6 +128,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
   const [presetNameInput, setPresetNameInput] = useState("");
   const [showPresetModal, setShowPresetModal] = useState(false);
   const [installingFramework, setInstallingFramework] = useState(false);
+  const [expandedVariantJobs, setExpandedVariantJobs] = useState<Record<string, boolean>>({});
 
   const handleInstallFramework = async () => {
     setInstallingFramework(true);
@@ -142,24 +183,93 @@ export const SignerPage: React.FC<SignerPageProps> = ({
     return () => { current = false; };
   }, [tweaks, inspectorTab, advanced]);
 
+  const enabledQueue = useMemo(() => getEnabledQueueItems(queue), [queue]);
+  const allEnabled = queue.length > 0 && enabledQueue.length === queue.length;
+  const someEnabled = enabledQueue.length > 0 && !allEnabled;
+
+  const statusByJob = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof getDeviceAppStatus>>();
+    if (!deviceApps) return map;
+    for (const item of queue) {
+      map.set(item.jobId, getDeviceAppStatus(item, deviceApps, teamId));
+    }
+    return map;
+  }, [queue, deviceApps, teamId]);
+
+  const showSelectNeeded = useMemo(() => {
+    if (queue.length < 2 || !deviceApps) return false;
+    let hasSame = false;
+    let hasNeeded = false;
+    for (const item of queue) {
+      const st = statusByJob.get(item.jobId);
+      if (st?.kind === "same_version") hasSame = true;
+      else if (isStatusNeedingInstall(st)) hasNeeded = true;
+    }
+    return hasSame && hasNeeded;
+  }, [queue, deviceApps, statusByJob]);
+
   const matchedPresetCount = useMemo(
-    () => queue.filter((q) => presets.some((p) => p.matchBundleId === q.ipa.bundleId)).length,
-    [queue, presets]
+    () => enabledQueue.filter((q) => presets.some((p) => p.matchBundleId === q.ipa.bundleId)).length,
+    [enabledQueue, presets]
   );
 
   const totalQueueSize = useMemo(
-    () => queue.reduce((sum, item) => sum + item.ipa.fileSize, 0),
-    [queue]
+    () => enabledQueue.reduce((sum, item) => sum + item.ipa.fileSize, 0),
+    [enabledQueue]
   );
 
-  const handleBrowseIpas = async () => {
-    const paths = await pickFiles({
-      title: t("select_ipa_files"),
-      multiple: true,
-      filters: [{ name: "iOS App Archive", extensions: ["ipa"] }],
+  const focusQueueItem = (jobId: string) => {
+    onSelectJob(jobId);
+    setExpandedVariantJobs((prev) => ({ ...prev, [jobId]: true }));
+    requestAnimationFrame(() => {
+      const card = document.getElementById(`queue-ipa-${jobId}`);
+      card?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      card?.focus({ preventScroll: true });
     });
-    if (paths.length > 0) {
-      await onAddIpas(paths);
+  };
+
+  useEffect(() => {
+    if (!importReport?.duplicates.length) return;
+    const affectedIds = [...new Set(importReport.duplicates.map((duplicate) => duplicate.jobId))];
+    setExpandedVariantJobs((prev) => {
+      const next = { ...prev };
+      for (const id of affectedIds) next[id] = true;
+      return next;
+    });
+    if (importReport.added === 0 && affectedIds[0]) {
+      const targetId = affectedIds[0];
+      requestAnimationFrame(() => {
+        const card = document.getElementById(`queue-ipa-${targetId}`);
+        card?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      });
+    }
+  }, [importReport?.id]);
+
+  const samePathDuplicatesByJob = useMemo(() => {
+    const map = new Map<string, string[]>();
+    if (!importReport) return map;
+    for (const duplicate of importReport.duplicates) {
+      if (duplicate.kind !== "same_path") continue;
+      const list = map.get(duplicate.jobId) ?? [];
+      if (!list.some((p) => normalizeIpaPath(p) === normalizeIpaPath(duplicate.path))) {
+        list.push(duplicate.path);
+      }
+      map.set(duplicate.jobId, list);
+    }
+    return map;
+  }, [importReport]);
+
+  const handleBrowseIpas = async () => {
+    if (isRunning) return;
+    try {
+      const paths = await pickFiles({
+        title: t("select_ipa_files"),
+        multiple: true,
+        filters: [{ name: "iOS App Archive", extensions: ["ipa"] }],
+      });
+      if (paths.length > 0) await onAddIpas(paths);
+    } catch (error: unknown) {
+      onNotify(String(error), "error");
     }
   };
 
@@ -255,14 +365,40 @@ export const SignerPage: React.FC<SignerPageProps> = ({
       : currentHookObj?.id !== "cydia_substrate" && cachedFrameworks.includes("ElleKit.framework"));
 
   return (
-    <div className="h-full grid grid-cols-[260px_minmax(0,1fr)] gap-3 px-3.5 pb-3 overflow-hidden">
+    <div className="h-full grid grid-cols-[clamp(310px,26vw,360px)_minmax(0,1fr)] gap-3 px-3.5 pb-3 overflow-hidden">
       {/* LEFT RAIL: BORDERLESS BATCH QUEUE */}
       <aside className="rounded-[18px] bg-[#11141c] p-3 flex flex-col gap-2.5 min-h-0 overflow-hidden">
-        <div className="flex items-center justify-between px-1 pt-0.5">
-          <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-            {t("queue_title")} ({queue.length})
-          </span>
-          <div className="flex items-center gap-1">
+        <div className="flex items-center justify-between gap-2 px-1 pt-0.5">
+          <div className="flex items-center gap-2 min-w-0">
+            {queue.length > 1 && (
+              <TonalCheckbox
+                checked={allEnabled}
+                indeterminate={someEnabled}
+                disabled={isRunning}
+                ariaLabel={t(allEnabled ? "queue_deselect_all" : "queue_select_all")}
+                title={t(allEnabled ? "queue_deselect_all" : "queue_select_all")}
+                onChange={() => onSetAllJobsEnabled(!allEnabled)}
+              />
+            )}
+            <span className="truncate text-[11px] font-bold uppercase tracking-wider text-slate-400">
+              {t("queue_title")} (
+              {queue.length > 1 && enabledQueue.length < queue.length
+                ? `${enabledQueue.length}/${queue.length + pendingIpaPaths.length}`
+                : queue.length + pendingIpaPaths.length}
+              )
+            </span>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            {showSelectNeeded && !isRunning && (
+              <button
+                type="button"
+                onClick={onSelectNeededJobs}
+                title={t("queue_select_needed_tip")}
+                className="px-2 py-1 rounded-lg bg-emerald-500/14 hover:bg-emerald-500/24 text-emerald-300 text-[10.5px] font-semibold transition-colors cursor-pointer"
+              >
+                {t("queue_select_needed")}
+              </button>
+            )}
             {hasCompletedJobs && !isRunning && (
               <button
                 onClick={onClearCompleted}
@@ -283,11 +419,22 @@ export const SignerPage: React.FC<SignerPageProps> = ({
           </div>
         </div>
 
+        {importReport && (
+          <IpaImportFeedback
+            key={importReport.id}
+            report={importReport}
+            queue={queue}
+            onGoTo={focusQueueItem}
+            onDismiss={onDismissImportReport}
+          />
+        )}
+
         {/* Queue items */}
         <div className="flex-1 overflow-y-auto space-y-2 pr-0.5">
-          {queue.length === 0 ? (
+          {queue.length === 0 && pendingIpaPaths.length === 0 ? (
             <button
               onClick={handleBrowseIpas}
+              disabled={isRunning}
               className="w-full h-44 rounded-2xl bg-[#181c27] hover:bg-[#202534] transition-colors flex flex-col items-center justify-center text-center px-4 cursor-pointer group"
             >
               <div className="w-10 h-10 rounded-xl bg-indigo-500/15 flex items-center justify-center mb-2.5 group-hover:scale-105 transition-transform">
@@ -306,28 +453,47 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                 item.options.bundleIdMode === "custom" && item.options.customBundleId
                   ? item.options.customBundleId
                   : item.ipa.bundleId;
+              const variants = getQueueVariants(item);
+              const activePathKey = normalizeIpaPath(item.ipa.path);
+              const variantsExpanded = expandedVariantJobs[item.jobId] ?? true;
+              const samePathDuplicates = samePathDuplicatesByJob.get(item.jobId) ?? [];
+              const enabled = isQueueItemEnabled(item);
+              const deviceStatus = statusByJob.get(item.jobId) ?? null;
+
               return (
                 <div
                   key={item.jobId}
+                  id={`queue-ipa-${item.jobId}`}
+                  tabIndex={-1}
                   onClick={() => onSelectJob(item.jobId)}
-                  className={`p-2.5 rounded-[14px] transition-all cursor-pointer ${
+                  className={`anim-rise p-2.5 rounded-[14px] transition-all duration-200 cursor-pointer focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-indigo-400 ${
                     isSelected
-                      ? "bg-gradient-to-br from-indigo-500/24 to-sky-500/10 shadow-lg shadow-black/25"
-                      : "bg-[#181c27] hover:bg-[#202534]"
-                  }`}
+                      ? "bg-gradient-to-br from-indigo-500/24 to-sky-500/10 ring-1 ring-inset ring-indigo-400/28 shadow-lg shadow-black/25"
+                      : "bg-[#181c27] hover:bg-[#1f2434] ring-1 ring-inset ring-transparent hover:ring-white/[0.06]"
+                  } ${!enabled ? (isSelected ? "opacity-80" : "opacity-55 hover:opacity-85") : ""}`}
                 >
                   <div className="flex items-start gap-2.5">
-                    {item.ipa.iconBase64 ? (
-                      <img
-                        src={item.ipa.iconBase64}
-                        alt={displayTitle}
-                        className="w-9 h-9 rounded-[10px] object-cover shrink-0 shadow-md shadow-black/30"
+                    <div className="flex items-center gap-2 shrink-0">
+                      <TonalCheckbox
+                        checked={enabled}
+                        disabled={isRunning}
+                        stopPropagation
+                        ariaLabel={`${t("queue_toggle_item")}: ${displayTitle}`}
+                        title={t("queue_toggle_item")}
+                        onChange={() => onToggleJobEnabled(item.jobId)}
                       />
-                    ) : (
-                      <div className="w-9 h-9 rounded-[10px] bg-gradient-to-br from-indigo-500/35 to-cyan-500/25 flex items-center justify-center shrink-0">
-                        <Package className="w-4 h-4 text-indigo-200" />
-                      </div>
-                    )}
+                      {item.ipa.iconBase64 ? (
+                        <img
+                          src={item.ipa.iconBase64}
+                          alt={displayTitle}
+                          className="w-9 h-9 rounded-[10px] object-cover shrink-0 shadow-md shadow-black/30"
+                        />
+                      ) : (
+                        <div className="w-9 h-9 rounded-[10px] bg-gradient-to-br from-indigo-500/35 to-cyan-500/25 flex items-center justify-center shrink-0">
+                          <Package className="w-4 h-4 text-indigo-200" />
+                        </div>
+                      )}
+                    </div>
 
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center justify-between gap-1">
@@ -355,7 +521,8 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                     <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/[0.05] text-slate-400">
                       {formatBytes(item.ipa.fileSize)}
                     </span>
-                    {item.options.bundleIdMode === "preserve_original" ? (
+                    {usesTeamId(item) || (item.options.bundleIdMode === "preserve_original" && !item.options.keepNotifications) ? null
+                      : item.options.keepNotifications ? (
                       <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 font-medium">
                         {t("tag_push_id")}
                       </span>
@@ -374,7 +541,184 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                         {t("tag_encrypted")}
                       </span>
                     )}
+                    {deviceStatus && (
+                      deviceStatus.kind === "not_installed" ? (
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-sky-500/14 text-sky-300 font-medium">
+                          {t("status_not_installed")}
+                        </span>
+                      ) : deviceStatus.kind === "update" ? (
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 font-semibold">
+                          {t("status_update")} v{deviceStatus.installedVersion} → v{item.ipa.version}
+                        </span>
+                      ) : deviceStatus.kind === "same_version" ? (
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/[0.06] text-slate-400 font-medium">
+                          {t("status_installed_same")} · v{deviceStatus.installedVersion}
+                        </span>
+                      ) : deviceStatus.kind === "downgrade" ? (
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/16 text-amber-200 font-medium">
+                          {t("status_downgrade")} (v{deviceStatus.installedVersion})
+                        </span>
+                      ) : (
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/18 text-amber-200 font-medium">
+                          {t(deviceStatus.appStore ? "status_app_store" : "status_other_signer")}
+                        </span>
+                      )
+                    )}
                   </div>
+
+                  {/* Inline Duplicate Variants Switcher */}
+                  {variants.length > 1 && (
+                    <div
+                      className="mt-2.5 border-t border-white/[0.07] pt-2"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        aria-expanded={variantsExpanded}
+                        onClick={() =>
+                          setExpandedVariantJobs((prev) => ({
+                            ...prev,
+                            [item.jobId]: !variantsExpanded,
+                          }))
+                        }
+                        className="flex w-full items-center justify-between gap-1.5 rounded-md px-1 py-0.5 text-[10.5px] font-semibold text-indigo-200 hover:bg-white/[0.05] transition-colors cursor-pointer"
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          <Layers aria-hidden className="size-3 text-indigo-300" />
+                          {t("queue_variants_count").replace("{count}", String(variants.length))}
+                        </span>
+                        <ChevronDown
+                          aria-hidden
+                          className={`size-3 text-slate-400 transition-transform duration-200 ${variantsExpanded ? "rotate-180" : ""}`}
+                        />
+                      </button>
+
+                      <div className="accordion" data-open={variantsExpanded ? "true" : "false"}>
+                        <div className="accordion-inner">
+                          <div className="mt-1.5 space-y-1">
+                            {variants.map((variant) => {
+                              const active = normalizeIpaPath(variant.path) === activePathKey;
+                              const fileName = variant.fileName || ipaFileName(variant.path);
+                              const hasPush = hasNotificationExtension(variant);
+                              const embeddedTweaks = extractEmbeddedTweaks(variant.dylibs);
+                              const tweakSummary = embeddedTweaks.length <= 2
+                                ? embeddedTweaks.join(", ")
+                                : `${embeddedTweaks.slice(0, 2).join(", ")} +${embeddedTweaks.length - 2}`;
+
+                              return (
+                                <div
+                                  key={variant.path}
+                                  className={`group flex items-center gap-1 rounded-lg transition-all duration-150 ${
+                                    active
+                                      ? "bg-indigo-500/20 ring-1 ring-inset ring-indigo-400/35"
+                                      : "bg-[#11141c]/80 hover:bg-white/[0.06] ring-1 ring-inset ring-white/[0.05]"
+                                  }`}
+                                >
+                                  <button
+                                    type="button"
+                                    disabled={isRunning || readiness.busy}
+                                    aria-pressed={active}
+                                    onClick={() => onSwitchVariant(item.jobId, variant)}
+                                    title={variant.path}
+                                    className="flex min-w-0 flex-1 items-start gap-2 px-2 py-1.5 text-left cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
+                                  >
+                                    <span
+                                      aria-hidden
+                                      className={`mt-0.5 flex size-3.5 shrink-0 items-center justify-center rounded-full border transition-colors ${
+                                        active
+                                          ? "border-indigo-300 bg-indigo-400"
+                                          : "border-slate-500 group-hover:border-slate-300"
+                                      }`}
+                                    >
+                                      {active && <span className="check-pop size-1.5 rounded-full bg-[#0b0d12]" />}
+                                    </span>
+                                    <span className="min-w-0 flex-1">
+                                      <span className="flex items-center justify-between gap-1.5">
+                                        <span
+                                          className={`truncate text-[11px] leading-4 ${
+                                            active ? "font-semibold text-white" : "font-medium text-slate-200"
+                                          }`}
+                                        >
+                                          {fileName}
+                                        </span>
+                                        {active && (
+                                          <span className="shrink-0 rounded bg-indigo-400/20 px-1.5 py-0 text-[9.5px] font-semibold text-indigo-200">
+                                            {t("queue_variant_active")}
+                                          </span>
+                                        )}
+                                      </span>
+                                      <span className="block truncate text-[10px] leading-4 text-slate-400">
+                                        v{variant.version}
+                                        {variant.buildNumber ? ` (${variant.buildNumber})` : ""} · {formatBytes(variant.fileSize)}
+                                      </span>
+                                      <span className="mt-1 flex flex-wrap items-center gap-1">
+                                        <span
+                                          className={`rounded px-1.5 py-0 text-[9.5px] font-semibold ${
+                                            hasPush
+                                              ? "bg-emerald-500/15 text-emerald-300"
+                                              : "bg-amber-500/15 text-amber-300"
+                                          }`}
+                                        >
+                                          {t(hasPush ? "variant_push_ok" : "variant_push_missing")}
+                                        </span>
+                                        {embeddedTweaks.length > 0 && (
+                                          <span
+                                            title={`${t("variant_tweaks_tip")}: ${embeddedTweaks.join(", ")}`}
+                                            className="max-w-[180px] truncate rounded bg-sky-500/14 px-1.5 py-0 text-[9.5px] font-medium text-sky-200"
+                                          >
+                                            {tweakSummary}
+                                          </span>
+                                        )}
+                                      </span>
+                                    </span>
+                                  </button>
+                                  {!active && (
+                                    <button
+                                      type="button"
+                                      disabled={isRunning || readiness.busy}
+                                      onClick={() => onRemoveVariant(item.jobId, variant.path)}
+                                      title={t("queue_variant_remove")}
+                                      aria-label={t("queue_variant_remove")}
+                                      className="mr-1 shrink-0 rounded p-1 text-slate-500 hover:bg-white/10 hover:text-rose-400 disabled:opacity-30 transition-colors cursor-pointer"
+                                    >
+                                      <X className="size-3" />
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Inline Same-Path Duplicate Notice */}
+                  {samePathDuplicates.length > 0 && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="mt-2 flex items-center justify-between gap-1.5 rounded-lg bg-white/[0.04] px-2 py-1 text-[10.5px] text-slate-300"
+                    >
+                      <span
+                        className="min-w-0 truncate"
+                        title={samePathDuplicates.map(ipaFileName).join(", ")}
+                      >
+                        {t("queue_import_same_path")}:{" "}
+                        <span className="font-medium text-slate-200">
+                          {samePathDuplicates.map(ipaFileName).join(", ")}
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onDismissJobDuplicates(item.jobId)}
+                        title={t("queue_import_dismiss")}
+                        aria-label={t("queue_import_dismiss")}
+                        className="shrink-0 rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white cursor-pointer"
+                      >
+                        <X className="size-3" />
+                      </button>
+                    </div>
+                  )}
 
                   {/* Progress Bar */}
                   {item.status !== "queued" && (
@@ -389,7 +733,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                               : "text-indigo-200"
                           }`}
                         >
-                          {item.message}
+                          {item.status === "error" ? explainError(item.message, lang) : item.message}
                         </span>
                         <span className="text-slate-400 font-mono shrink-0 ml-2">
                           {item.percent}%
@@ -402,7 +746,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                               ? "bg-emerald-400"
                               : item.status === "error"
                               ? "bg-rose-500"
-                              : "bg-gradient-to-r from-indigo-500 to-sky-400"
+                              : "progress-sheen"
                           }`}
                           style={{ width: `${item.percent}%` }}
                         />
@@ -413,27 +757,51 @@ export const SignerPage: React.FC<SignerPageProps> = ({
               );
             })
           )}
+          <div role="status" className="empty:hidden space-y-2">
+            {pendingIpaPaths.map((path) => (
+              <div key={path} className="flex items-center gap-2.5 rounded-[14px] bg-[#181c27] p-2.5">
+                <div className="flex size-9 shrink-0 items-center justify-center rounded-[10px] bg-indigo-500/15">
+                  <Loader2 aria-hidden className="size-4 animate-spin text-indigo-300 motion-reduce:animate-none" />
+                </div>
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-semibold text-slate-100" title={path}>{ipaFileName(path)}</p>
+                  <p className="mt-0.5 text-[11px] text-slate-400">{t("queue_inspecting")}</p>
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
 
         {/* Queue Footer: Summary + Compact Drop Trigger */}
         <div className="space-y-2 shrink-0 pt-1">
           {queue.length > 0 && (
             <div className="rounded-xl bg-white/[0.025] px-3 py-2 space-y-1 text-[11px]">
+              {queue.length > 1 && (
+                <div className="flex items-center justify-between text-slate-400">
+                  <span>{t("batch_selected_count")}</span>
+                  <span className={`font-semibold ${enabledQueue.length > 0 ? "text-indigo-200" : "text-slate-500"}`}>
+                    {enabledQueue.length} / {queue.length} IPA
+                  </span>
+                </div>
+              )}
               <div className="flex items-center justify-between text-slate-400">
                 <span>{t("batch_total_size")}</span>
                 <span className="font-semibold text-slate-200">{formatBytes(totalQueueSize)}</span>
               </div>
-              <div className="flex items-center justify-between text-slate-400">
-                <span>{t("batch_preset_match")}</span>
-                <span className="font-semibold text-emerald-300">
-                  {matchedPresetCount} / {queue.length}
-                </span>
-              </div>
+              {presets.length > 0 && (
+                <div className="flex items-center justify-between text-slate-400">
+                  <span>{t("batch_preset_match")}</span>
+                  <span className="font-semibold text-emerald-300">
+                    {matchedPresetCount} / {enabledQueue.length}
+                  </span>
+                </div>
+              )}
             </div>
           )}
 
           <button
             onClick={handleBrowseIpas}
+            disabled={isRunning}
             className="w-full py-2.5 px-3 rounded-xl bg-[#181c27] hover:bg-indigo-500/18 text-slate-300 hover:text-indigo-200 text-[11.5px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
@@ -444,7 +812,12 @@ export const SignerPage: React.FC<SignerPageProps> = ({
 
       {/* RIGHT WORKSPACE: SMART BORDERLESS INSPECTOR */}
       <section className="rounded-[18px] bg-[#11141c] p-4 overflow-y-auto min-w-0">
-        {!selectedItem ? (
+        {!selectedItem && pendingIpaPaths.length > 0 ? (
+          <div className="flex h-full flex-col items-center justify-center gap-3 text-slate-200">
+            <Loader2 aria-hidden className="size-7 animate-spin text-indigo-300 motion-reduce:animate-none" />
+            <p className="text-sm font-semibold">{t("queue_inspecting")}</p>
+          </div>
+        ) : !selectedItem ? (
           <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto">
             <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-indigo-500/20 to-sky-500/20 flex items-center justify-center mb-4 shadow-xl shadow-indigo-500/10">
               <Sparkles className="w-8 h-8 text-indigo-300" />
@@ -453,6 +826,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
             <p className="text-xs text-slate-400 mt-2 leading-relaxed">{t("guide_first_desc")}</p>
             <button
               onClick={handleBrowseIpas}
+              disabled={isRunning}
               className="mt-5 px-4 py-2.5 rounded-xl bg-gradient-to-r from-indigo-500 to-sky-500 hover:brightness-110 text-white text-xs font-semibold flex items-center gap-2 transition-all shadow-lg shadow-indigo-500/25 cursor-pointer"
             >
               <FilePlus2 className="w-4 h-4" />
@@ -460,11 +834,11 @@ export const SignerPage: React.FC<SignerPageProps> = ({
             </button>
           </div>
         ) : (
-          <div className="max-w-5xl mx-auto space-y-3">
+          <div key={`${selectedItem.jobId}:${selectedItem.ipa.path}`} className="anim-inspect max-w-5xl mx-auto space-y-3">
             <div className="flex items-center justify-between gap-3">
               <h3 className="text-xs font-semibold text-slate-100"><span className="mr-2 text-indigo-300">1.</span>{" "}{t("guide_ipa")}</h3>
               <button type="button" onClick={() => setAdvanced((open) => !open)} aria-expanded={advanced}
-                className="rounded-lg bg-[#202534] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-[#2b3345] cursor-pointer">
+                className="rounded-lg bg-[#202534] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-[#2b3345] transition-colors cursor-pointer">
                 {t(advanced ? "guide_hide_advanced" : "guide_advanced")}
               </button>
             </div>
@@ -500,6 +874,19 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                     <span className="px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-white/[0.06] text-slate-300">
                       v{selectedItem.ipa.version} · iOS {selectedItem.ipa.minIosVersion}+
                     </span>
+                    {(() => {
+                      const tweaks = extractEmbeddedTweaks(selectedItem.ipa.dylibs);
+                      if (tweaks.length === 0) return null;
+                      const label = tweaks.length <= 2 ? tweaks.join(", ") : `${tweaks.slice(0, 2).join(", ")} +${tweaks.length - 2}`;
+                      return (
+                        <span
+                          title={`${t("variant_tweaks_tip")}: ${tweaks.join(", ")}`}
+                          className="max-w-[240px] truncate px-2 py-0.5 rounded-full text-[10.5px] font-medium bg-sky-500/14 text-sky-200"
+                        >
+                          {label}
+                        </span>
+                      );
+                    })()}
                     {advanced && (selectedItem.ipa.isEncrypted ? (
                       <span className="px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-rose-500/18 text-rose-300">
                         {t("encrypted_warn")}
@@ -548,11 +935,9 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                       label: p.name,
                       sublabel: p.matchBundleId,
                       badge:
-                        p.options.bundleIdMode === "preserve_original"
-                          ? t("tag_push_id")
-                          : t("tag_duplicate"),
-                      badgeTone:
-                        p.options.bundleIdMode === "preserve_original" ? "emerald" : "amber",
+                        p.options.keepNotifications ? t("tag_push_id")
+                          : p.options.bundleIdMode === "custom" ? t("tag_duplicate") : undefined,
+                      badgeTone: p.options.keepNotifications ? "emerald" : "amber",
                     }))}
                   />
                 )}
@@ -579,7 +964,7 @@ export const SignerPage: React.FC<SignerPageProps> = ({
               </div>}
             </div>
 
-            <SigningReadiness key={selectedItem.jobId} item={selectedItem} {...readiness} />
+            <SigningReadiness key={`${selectedItem.jobId}:${selectedItem.ipa.path}`} item={selectedItem} {...readiness} />
 
             {/* Inline Save Preset Drawer */}
             {advanced && showPresetModal && (
@@ -816,6 +1201,12 @@ export const SignerPage: React.FC<SignerPageProps> = ({
                                 <div className="text-[10.5px] text-slate-500 truncate font-mono">
                                   {tw.path}
                                 </div>
+                                {tw.kind === "dylib" && <label className="mt-0.5 flex w-fit cursor-pointer items-center gap-1.5 text-[11px] text-slate-300" title={t("tweak_extensions_hint")}>
+                                  <input type="checkbox" className="accent-indigo-500" disabled={isRunning} checked={loadsInExtensions(tw)}
+                                    onChange={(event) => { const intoExtensions = event.currentTarget.checked;
+                                      onUpdateOptions(selectedItem.jobId, { tweaks: selectedItem.options.tweaks.map((other, i) => i === idx ? { ...other, intoExtensions } : other) }); }} />
+                                  {t("tweak_extensions")}
+                                </label>}
                               </td>
                               <td className="py-1 px-3 text-right">
                                 <button

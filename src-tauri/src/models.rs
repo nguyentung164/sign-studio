@@ -14,6 +14,12 @@ pub struct PluginInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IpaInfo {
+    #[serde(default)]
+    pub source_hash: Option<String>,
+    #[serde(default)]
+    pub device_families: Vec<u64>,
+    #[serde(default)]
+    pub expanded_size: u64,
     pub path: String,
     pub file_name: String,
     pub file_size: u64,
@@ -38,6 +44,11 @@ pub struct IpaInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EmbeddedInstallProfile {
+    /// Application identifier including its prefix, as granted to the signed app.
+    #[serde(default)]
+    pub app_id: String,
+    #[serde(default)]
+    pub aps_environment: Option<String>,
     pub bundle_id_pattern: String,
     pub profile_type: String,
     pub provisioned_devices: Vec<String>,
@@ -76,6 +87,15 @@ pub struct TweakItem {
     pub path: String,
     pub name: String,
     pub kind: String, // "deb" | "dylib" | "framework" | "zip"
+    /// Load this library in app extensions too. Sideload fixes need it to keep notification previews working.
+    #[serde(default)]
+    pub into_extensions: Option<bool>,
+}
+
+impl TweakItem {
+    pub fn loads_in_extensions(&self) -> bool {
+        self.into_extensions.unwrap_or_else(|| self.name.to_ascii_lowercase().contains("pluginsinject"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,11 +125,18 @@ pub struct SigningOptions {
     pub upload_chunk_mb: u32,
     #[serde(default)]
     pub auto_replace_mismatched: bool,
+    /// Keep the original Bundle ID and sign with a distribution profile of another App ID that has push rights.
+    #[serde(default)]
+    pub keep_notifications: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchJobRequest {
+    /// Devices where the user agreed to remove an app that iOS cannot update.
+    #[serde(default)]
+    pub replace_udids: Vec<String>,
+    pub input_fingerprint: String,
     pub job_id: String,
     pub ipa_path: String,
     pub options: SigningOptions,
@@ -165,6 +192,7 @@ pub struct VaultProfile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceInfo {
+    pub free_bytes: Option<u64>,
     pub udid: String,
     pub name: String,
     pub model: String,
@@ -178,6 +206,10 @@ pub struct DeviceInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstalledAppInfo {
+    pub build_number: String,
+    pub team_id: Option<String>,
+    pub application_identifier: Option<String>,
+    pub developer_signed: Option<bool>,
     pub bundle_id: String,
     pub name: String,
     pub version: String,
@@ -203,6 +235,24 @@ pub struct AscConfig {
     pub team_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) key_credential: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppleTeam {
+    #[serde(default)]
+    pub personal: Option<bool>,
+    pub id: String,
+    pub name: String,
+}
+
+/// The signed-in Apple ID. Its session and password are kept in the system credential store.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppleIdConfig {
+    pub email: String,
+    pub team_id: String,
+    pub teams: Vec<AppleTeam>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,6 +297,15 @@ pub struct CreatePushProfileRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrepareAppleSigningRequest {
+    /// App ID of the copy on the device. Signing with it again updates that copy and keeps its data.
+    #[serde(default)]
+    pub notification_app_id: Option<String>,
+    #[serde(default)]
+    pub keep_notifications: bool,
+    #[serde(default)]
+    pub extension_suffixes: Vec<String>,
+    #[serde(default)]
+    pub renewal: bool,
     pub app_name: String,
     pub bundle_id: String,
     pub device_udids: Vec<String>,
@@ -297,51 +356,6 @@ pub struct GithubLocalBuildRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GithubWorkflowTriggerRequest {
-    pub repo: String,         // "owner/repo"
-    pub workflow_file: String, // e.g. "build.yml"
-    pub git_ref: String,      // e.g. "main"
-    pub github_token: String,
-    pub inputs: serde_json::Map<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GithubWorkflowRunInfo {
-    pub id: u64,
-    pub name: String,
-    pub status: String,
-    pub conclusion: Option<String>,
-    pub html_url: String,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AltStoreSource {
-    pub id: String,
-    pub name: String,
-    pub url: String,
-    pub app_count: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AltStoreApp {
-    pub name: String,
-    pub bundle_identifier: String,
-    pub developer_name: String,
-    pub version: String,
-    pub version_date: String,
-    pub subtitle: String,
-    pub icon_url: String,
-    pub download_url: String,
-    pub size: u64,
-    pub source_name: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct LogEvent {
     pub timestamp: String,
     pub level: String, // "info" | "success" | "warn" | "error" | "debug"
@@ -372,8 +386,8 @@ pub struct AppDatabase {
     pub profiles: Vec<VaultProfile>,
     pub presets: Vec<AppPreset>,
     pub asc_config: Option<AscConfig>,
-    pub altstore_sources: Vec<AltStoreSource>,
-    pub github_token: Option<String>,
+    #[serde(default)]
+    pub apple_id: Option<AppleIdConfig>,
     #[serde(default = "default_true")]
     pub auto_cleanup_after_install: bool,
     #[serde(default, skip_deserializing)]
@@ -387,8 +401,7 @@ impl Default for AppDatabase {
             profiles: Vec::new(),
             presets: Vec::new(),
             asc_config: None,
-            altstore_sources: Vec::new(),
-            github_token: None,
+            apple_id: None,
             auto_cleanup_after_install: true,
             credential_migration_pending: false,
         }

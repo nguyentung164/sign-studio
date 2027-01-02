@@ -32,10 +32,17 @@ requires WebKitGTK 4.1 for the desktop interface.
   - Pure-Rust `.deb` / `.dylib` / `.framework` / `.zip` injector with Mach-O `LC_LOAD_DYLIB` patching and runtime hooking framework options (**ElleKit**, **Cydia Substrate**, **Substitute**, **Sideload Spoofer**).
 - **GitHub IPA Builder:**
   - **Local Release Builder**: paste any GitHub release URL (e.g. `https://github.com/mumuisdog/ThreadsPulse/releases/tag/v1.38.0`), pick `.deb`/tweak assets + decrypted base IPA (local or URL), build & queue in 1 click.
-  - **GitHub Actions Remote**: trigger `workflow_dispatch`, monitor runs, and download `.ipa` artifacts directly.
+- **Automatic signing (Apple ID):**
+  - Sign in once with an Apple ID, including a free one, then press Install. Each install registers the device, creates a development certificate when needed, and fetches a fresh profile. Apps signed by a free account run for 7 days.
+  - This uses the same private services as Xcode through [isideload](https://github.com/nab138/isideload), not an official third-party API, so consider a secondary Apple ID. The `ani.iloader.app` server supplies the device identity and does not receive the Apple ID or password. Push notifications need a paid team and **Keep push notifications**.
+  - The session, signing key, and optional password are kept in the system credential store.
+  - Before anything is registered, SignStudio scans the whole queue and counts the App IDs it needs. Each kept extension gets its own profile.
+  - **Devices** lists the apps installed with SignStudio, their remaining time and the account limits. Renewal keeps the app data and can run automatically in the last 48 hours while SignStudio is open and the device is connected.
+- **Keep push notifications (paid Apple Developer account):**
+  - Works for any modified IPA. The app keeps its original Bundle ID and is signed with a distribution certificate and an App ID of your team that has push rights, for example `com.example.app.TEAMID`. It needs the signed-in Apple ID, a `.p8` key, or your own `.p12` with a push-enabled Ad Hoc profile.
+  - It takes the place of the App Store app. SignStudio asks before it removes a copy that iOS cannot update. Use a build that includes its notification extension. Delivery still depends on the service behind the app.
 - **Automatic signing (App Store Connect API `.p8`):**
   - Connect a Team Key once. Each install reuses a matching profile or creates one for the app and devices. It registers devices and creates a certificate when needed. If another developer owns the Bundle ID, SignStudio adds your team ID to it.
-  - Advanced: generate Explicit Bundle ID + Push + App Groups + Communication + Ad Hoc `.mobileprovision` directly from SignStudio without opening Apple Developer Portal.
 - **Device Manager:**
   - Inspect connected USB/Wi-Fi devices, copy UDIDs, list or uninstall apps, and capture crash console logs (syslog).
 - **Guided install:** Check the Bundle ID, signing identity, profile and target devices before packaging. Retry only failed installations for up to 30 minutes using the signed IPA. Replacing a conflicting app requires a separate confirmation for that device.

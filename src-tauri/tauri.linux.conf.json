@@ -2,15 +2,18 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "SignStudio — iOS IPA Signer & Tweak Studio",
         "width": 1340,
         "height": 860,
         "minWidth": 1060,
         "minHeight": 700,
         "resizable": true,
+        "visible": false,
         "decorations": false,
         "transparent": true,
-        "shadow": false
+        "shadow": false,
+        "theme": "Dark"
       }
     ]
   }

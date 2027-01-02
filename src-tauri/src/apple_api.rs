@@ -4,6 +4,7 @@ use crate::signer::inspect_mobileprovision;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+use isideload::dev::developer_session::{AppGroupsApi, AppIdsApi, DeveloperSession, DeveloperTeam};
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -118,6 +119,118 @@ fn build_client() -> Result<Client> {
         .map_err(Into::into)
 }
 
+/// The App Store Connect resources. Xcode offers the same ones to a signed-in Apple ID, so a paid
+/// account needs no API key to create a distribution certificate and profile.
+pub struct AppleApi {
+    http: Client,
+    access: Access,
+}
+
+enum Access {
+    Key(String),
+    Session(Box<(tokio::sync::Mutex<DeveloperSession>, DeveloperTeam)>),
+}
+
+const SESSION_BASE: &str = "https://developerservices2.apple.com/services/v1";
+
+impl AppleApi {
+    pub async fn with_key(config: &AscConfig) -> Result<Self> {
+        Ok(Self { access: Access::Key(generate_jwt(config).await?), http: build_client()? })
+    }
+
+    pub fn with_session(session: DeveloperSession, team: DeveloperTeam) -> Result<Self> {
+        Ok(Self { access: Access::Session(Box::new((tokio::sync::Mutex::new(session), team))), http: build_client()? })
+    }
+
+    pub fn uses_session(&self) -> bool {
+        matches!(self.access, Access::Session(_))
+    }
+
+    async fn request(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
+        match &self.access {
+            Access::Key(token) => asc_request(&self.http, token, method, path, body).await,
+            Access::Session(access) => {
+                let (session, team) = access.as_ref();
+                session_request(&mut *session.lock().await, &team.team_id, method, path, body).await
+            }
+        }
+    }
+
+    /// Lets the app and its notification extension share data. Only an Apple ID session can link a group.
+    async fn link_app_group(&self, bundle_id: &str, name: &str, group: &str) -> Result<bool> {
+        let Access::Session(access) = &self.access else { return Ok(false) };
+        let (session, team) = access.as_ref();
+        let mut session = session.lock().await;
+        let linked = async {
+            let group = session.ensure_app_group(team, name, group, None).await?;
+            let Some(mut app_id) = session.list_app_ids(team, None).await?.app_ids.into_iter()
+                .find(|app_id| app_id.identifier == bundle_id) else { return Ok(false) };
+            app_id.ensure_group_feature(&mut session, team).await?;
+            session.assign_app_group(team, &group, &app_id, None).await?;
+            Ok::<_, rootcause::Report>(true)
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(90), linked).await
+            .context("Apple did not respond within 90 seconds")?.map_err(crate::apple_id::explain)
+    }
+}
+
+/// Xcode's transport: reads are POST requests with an override header, and every body names the team.
+fn session_payload(team_id: &str, method: &reqwest::Method, path: &str, body: Option<Value>) -> Result<(String, Value)> {
+    let (resource, query) = path.split_once('?').unwrap_or((path, ""));
+    let payload = if *method == reqwest::Method::GET {
+        json!({ "teamId": team_id, "urlEncodedQueryParams": query })
+    } else {
+        anyhow::ensure!(*method == reqwest::Method::POST, "Unsupported Apple request");
+        let mut body = body.context("Missing request body")?;
+        body["data"]["attributes"]["teamId"] = json!(team_id);
+        body
+    };
+    Ok((format!("{SESSION_BASE}{resource}"), payload))
+}
+
+async fn session_request(
+    session: &mut DeveloperSession,
+    team_id: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value> {
+    let (url, payload) = session_payload(team_id, &method, path, body)?;
+    let read_only = method == reqwest::Method::GET;
+    let mut attempts = 0;
+    loop {
+        let mut headers = session.v1_headers().await.map_err(crate::apple_id::explain)?;
+        if read_only {
+            headers.insert("X-HTTP-Method-Override", "GET".parse()?);
+        }
+        let request = session.get_grandslam_client().post(&url).map_err(crate::apple_id::explain)?
+            .headers(headers).json(&payload).send();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(60), request).await
+            .context("Apple did not respond within 60 seconds")?;
+        let temporary = match &response {
+            Ok(response) => response.status().is_server_error() || response.status().as_u16() == 429,
+            Err(_) => true,
+        };
+        // Only reads are repeated. The outcome of a lost write is unknown.
+        if read_only && temporary && attempts < 2 {
+            attempts += 1;
+            tokio::time::sleep(std::time::Duration::from_secs(attempts * 2)).await;
+            continue;
+        }
+        let response = response.map_err(|error| anyhow!("error sending request: {error}"))?;
+        let status = reqwest::StatusCode::from_u16(response.status().as_u16())?;
+        let text = response.text().await?;
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(anyhow!(crate::apple_id::LOGIN_REQUIRED));
+        }
+        let json = if text.is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::Null) };
+        if !status.is_success() || json["errors"].as_array().is_some_and(|errors| !errors.is_empty()) {
+            return Err(asc_error(status, &text).into());
+        }
+        return Ok(json);
+    }
+}
+
 async fn asc_request(
     client: &Client,
     token: &str,
@@ -126,11 +239,38 @@ async fn asc_request(
     body: Option<Value>,
 ) -> Result<Value> {
     let url = format!("{}{}", asc_base(), path);
-    let mut req = client.request(method, &url).bearer_auth(token);
-    if let Some(b) = body {
-        req = req.json(&b);
-    }
-    let resp = req.send().await?;
+    let read_only = method == reqwest::Method::GET;
+    let mut attempts = 0u32;
+    let resp = loop {
+        let mut req = client.request(method.clone(), &url).bearer_auth(token);
+        if let Some(value) = body.as_ref() {
+            req = req.json(value);
+        }
+        let result = req.send().await;
+        if !read_only || attempts >= 2 {
+            break result?;
+        }
+        let delay = match result {
+            Ok(response) if response.status().is_server_error()
+                || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                // Do not shorten the server's wait or replay a write whose outcome is unknown.
+                if let Some(header) = response.headers().get(reqwest::header::RETRY_AFTER) {
+                    let seconds = header.to_str().ok().and_then(|value| value.parse::<u64>().ok());
+                    match seconds {
+                        Some(seconds) if seconds <= 15 => seconds,
+                        _ => break response,
+                    }
+                } else {
+                    1 << attempts
+                }
+            }
+            Ok(response) => break response,
+            Err(error) if error.is_connect() || error.is_timeout() => 1 << attempts,
+            Err(error) => return Err(error.into()),
+        };
+        attempts += 1;
+        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+    };
     let status = resp.status();
     let text = resp.text().await?;
     if !status.is_success() {
@@ -152,25 +292,23 @@ pub async fn verify_credentials(config: &AscConfig, pem: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn list_resources(client: &Client, token: &str, first: &str) -> Result<Vec<Value>> {
+async fn list_resources(api: &AppleApi, first: &str) -> Result<Vec<Value>> {
     let mut path = first.to_owned();
     let mut result = Vec::new();
     for _ in 0..25 {
-        let response = asc_request(client, token, reqwest::Method::GET, &path, None).await?;
+        let response = api.request(reqwest::Method::GET, &path, None).await?;
         let page = response["data"].as_array().context("Apple did not return a resource list")?;
         result.extend(page.iter().cloned());
         let Some(next) = response["links"]["next"].as_str() else { return Ok(result); };
-        let next = next.strip_prefix(asc_base()).filter(|p| p.starts_with('/'))
+        let next = [asc_base(), SESSION_BASE].iter().find_map(|base| next.strip_prefix(base)).filter(|p| p.starts_with('/'))
             .context("Apple returned an unexpected pagination URL")?;
         path = next.to_owned();
     }
     Err(anyhow!("Apple returned too many pages. Narrow the account’s resources and retry."))
 }
 
-pub async fn list_asc_devices(config: &AscConfig) -> Result<Vec<AscDevice>> {
-    let token = generate_jwt(config).await?;
-    let client = build_client()?;
-    let records = list_resources(&client, &token, "/devices?limit=200").await?;
+pub async fn list_asc_devices(api: &AppleApi) -> Result<Vec<AscDevice>> {
+    let records = list_resources(api, "/devices?limit=200").await?;
     let mut out = Vec::new();
     for item in records {
         let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
@@ -187,9 +325,7 @@ pub async fn list_asc_devices(config: &AscConfig) -> Result<Vec<AscDevice>> {
     Ok(out)
 }
 
-pub async fn register_asc_device(config: &AscConfig, name: &str, udid: &str) -> Result<AscDevice> {
-    let token = generate_jwt(config).await?;
-    let client = build_client()?;
+pub async fn register_asc_device(api: &AppleApi, name: &str, udid: &str) -> Result<AscDevice> {
     let body = json!({
         "data": {
             "type": "devices",
@@ -200,7 +336,7 @@ pub async fn register_asc_device(config: &AscConfig, name: &str, udid: &str) -> 
             }
         }
     });
-    let json = asc_request(&client, &token, reqwest::Method::POST, "/devices", Some(body)).await?;
+    let json = api.request(reqwest::Method::POST, "/devices", Some(body)).await?;
     let item = json.get("data").ok_or_else(|| anyhow!("Missing device data"))?;
     let attrs = item.get("attributes").unwrap_or(&Value::Null);
     Ok(AscDevice {
@@ -213,12 +349,10 @@ pub async fn register_asc_device(config: &AscConfig, name: &str, udid: &str) -> 
     })
 }
 
-pub async fn list_asc_certificates(config: &AscConfig) -> Result<Vec<AscCertificate>> {
-    let token = generate_jwt(config).await?;
-    let client = build_client()?;
-    let records = list_resources(
-        &client, &token, "/certificates?limit=100&fields[certificates]=name,displayName,certificateType,expirationDate,certificateContent,activated",
-    ).await?;
+pub async fn list_asc_certificates(api: &AppleApi) -> Result<Vec<AscCertificate>> {
+    let records = list_resources(api, if api.uses_session() { "/certificates?limit=200" } else {
+        "/certificates?limit=100&fields[certificates]=name,displayName,certificateType,expirationDate,certificateContent,activated"
+    }).await?;
     Ok(records.iter().filter_map(|record| {
         let cert = parse_certificate(record)?;
         matches!(cert.certificate_type.as_str(), "DISTRIBUTION" | "IOS_DISTRIBUTION" | "DEVELOPMENT" | "IOS_DEVELOPMENT")
@@ -254,20 +388,11 @@ pub fn is_distribution(cert: &AscCertificate) -> bool {
 }
 
 pub async fn get_or_create_distribution_certificate(
-    config: &AscConfig,
+    api: &AppleApi,
+    key_id: &str,
     records: &[AscCertificate],
-) -> Result<(AscCertificate, String)> {
-    let id = format!("asc-signing:{}", config.issuer_id);
-    let key_id = id.clone();
-    let key = tokio::task::spawn_blocking(move || -> Result<InMemoryPrivateKey> {
-        if let Some(key) = credentials::read(&key_id)? {
-            return Ok(InMemoryPrivateKey::from_pkcs8_der(key.as_slice())?);
-        }
-        let rsa = rsa::RsaPrivateKey::new(&mut rand_core::OsRng, 2048)?;
-        let der = rsa.to_pkcs8_der()?;
-        credentials::write(&key_id, der.as_bytes())?;
-        Ok(InMemoryPrivateKey::from_pkcs8_der(der.as_bytes())?)
-    }).await??;
+) -> Result<AscCertificate> {
+    let key = signing_key(key_id, true).await?;
     let public_key = key.public_key_data();
     let matches_key = |certificate: &AscCertificate| {
         certificate.certificate_content.as_ref()
@@ -275,20 +400,34 @@ pub async fn get_or_create_distribution_certificate(
             .is_some_and(|certificate| certificate.public_key_data() == public_key)
     };
     if let Some(existing) = records.iter().find(|cert| is_distribution(cert) && matches_key(cert)) {
-        return Ok((existing.clone(), id));
+        return Ok(existing.clone());
     }
 
     let csr = distribution_csr(&key)?.encode_pem()?;
-    let token = generate_jwt(config).await?;
-    let client = build_client()?;
     let body = json!({"data": {"type": "certificates", "attributes": {
         "certificateType": "DISTRIBUTION",
         "csrContent": csr,
     }}});
-    let response = asc_request(&client, &token, reqwest::Method::POST, "/certificates", Some(body)).await?;
-    let issued = parse_certificate(&response["data"]).filter(matches_key)
-        .context("Apple did not return a certificate matching the generated signing key. Sync and retry.")?;
-    Ok((issued, id))
+    let response = api.request(reqwest::Method::POST, "/certificates", Some(body)).await.map_err(|error| {
+        // Never revoke one here. Other computers and installed apps depend on it.
+        if is_conflict(&error) { anyhow!("DISTRIBUTION_LIMIT: {error}") } else { error }
+    })?;
+    parse_certificate(&response["data"]).filter(matches_key)
+        .context("Apple did not return a certificate matching the generated signing key. Sync and retry.")
+}
+
+pub(crate) async fn signing_key(id: &str, allow_create: bool) -> Result<InMemoryPrivateKey> {
+    let key_id = id.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<InMemoryPrivateKey> {
+        if let Some(key) = credentials::read(&key_id)? {
+            return Ok(InMemoryPrivateKey::from_pkcs8_der(key.as_slice())?);
+        }
+        anyhow::ensure!(allow_create, "The signing key is missing. Renew manually with your original signing identity.");
+        let rsa = rsa::RsaPrivateKey::new(&mut rand_core::OsRng, 2048)?;
+        let der = rsa.to_pkcs8_der()?;
+        credentials::write(&key_id, der.as_bytes())?;
+        Ok(InMemoryPrivateKey::from_pkcs8_der(der.as_bytes())?)
+    }).await?
 }
 
 fn distribution_csr(key: &InMemoryPrivateKey) -> Result<x509_certificate::rfc2986::CertificationRequest> {
@@ -301,6 +440,18 @@ fn distribution_csr(key: &InMemoryPrivateKey) -> Result<x509_certificate::rfc298
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apple_id_sessions_send_the_team_and_tunnel_reads() {
+        let (url, body) = session_payload("TEAM1", &reqwest::Method::GET, "/bundleIds?limit=200&filter[identifier]=com.a", None).unwrap();
+        assert_eq!(url, "https://developerservices2.apple.com/services/v1/bundleIds");
+        assert_eq!(body, json!({"teamId": "TEAM1", "urlEncodedQueryParams": "limit=200&filter[identifier]=com.a"}));
+        let (url, body) = session_payload("TEAM1", &reqwest::Method::POST, "/profiles",
+            Some(json!({"data": {"type": "profiles", "attributes": {"name": "x"}}}))).unwrap();
+        assert!(url.ends_with("/services/v1/profiles"));
+        assert_eq!(body, json!({"data": {"type": "profiles", "attributes": {"name": "x", "teamId": "TEAM1"}}}));
+        assert!(session_payload("TEAM1", &reqwest::Method::DELETE, "/profiles/1", None).is_err());
+    }
 
     #[test]
     fn distribution_csr_uses_the_locally_generated_key() {
@@ -362,8 +513,8 @@ mod tests {
         let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = requests.clone();
         std::thread::spawn(move || serve_bundle_ids(listener, log));
-        let client = Client::builder().no_proxy().build().unwrap();
-        let choose = |id: &'static str, team: &'static str| choose_bundle_id(&client, "token", id, "My App™ 2", team);
+        let api = AppleApi { http: Client::builder().no_proxy().build().unwrap(), access: Access::Key("token".into()) };
+        let choose = |id: &'static str, team: &'static str| resolve_bundle_id(&api, id, "My App™ 2", team);
 
         // An available ID is registered unchanged, and a longer existing ID is not mistaken for it.
         assert_eq!(choose("com.mine.app", "TEAM1").await.unwrap(), "com.mine.app");
@@ -375,6 +526,19 @@ mod tests {
         requests.lock().unwrap().clear();
         assert_eq!(choose("com.other.taken", "TEAM1").await.unwrap(), "com.other.taken.TEAM1");
         assert!(requests.lock().unwrap().iter().all(|r| r.starts_with("GET")));
+
+        // Keeping notifications never claims the original ID. It uses one of the team's own, and reuses it.
+        requests.lock().unwrap().clear();
+        for _ in 0..2 {
+            assert_eq!(notification_app_id(&api, "com.any.mod", None, "My App 2", "TEAM1").await.unwrap(), "com.any.mod.TEAM1");
+        }
+        // The copy on the device keeps its App ID if the team still owns it, so the update keeps its data.
+        let installed = |id| notification_app_id(&api, "com.any.mod", Some(id), "My App 2", "TEAM1");
+        assert_eq!(installed("com.mine.app").await.unwrap(), "com.mine.app");
+        assert_eq!(installed("com.gone.app").await.unwrap(), "com.any.mod.TEAM1");
+        requests.lock().unwrap().truncate(5);
+        assert_eq!(*requests.lock().unwrap(), ["GET com.any.mod", "GET com.any.mod.TEAM1", "POST com.any.mod.TEAM1",
+            "GET com.any.mod", "GET com.any.mod.TEAM1"]);
 
         // Without a team ID, or for other failures, Apple's explanation is reported.
         let error = choose("com.third.taken", "").await.unwrap_err().to_string();
@@ -397,7 +561,7 @@ mod tests {
 /// Creates/reuses Explicit Bundle ID, enables Push + App Groups + Communication + Time-Sensitive,
 /// generates an IOS_APP_ADHOC profile, saves `.mobileprovision`, and returns parsed `VaultProfile`.
 pub async fn create_push_adhoc_profile(
-    config: &AscConfig,
+    api: &AppleApi,
     req: &CreatePushProfileRequest,
     profiles_dir: &Path,
     log: &(dyn Fn(&str) + Send + Sync),
@@ -405,12 +569,10 @@ pub async fn create_push_adhoc_profile(
     if !crate::ipa::is_valid_bundle_id(&req.bundle_id) || req.device_ids.is_empty() || req.certificate_id.is_empty() {
         return Err(anyhow!("An explicit Bundle ID, distribution certificate, and at least one registered device are required."));
     }
-    let token = generate_jwt(config).await?;
-    let client = build_client()?;
 
     // 1. Find or create Explicit Bundle ID
     log(&format!("Checking/registering Explicit Bundle ID: {}", req.bundle_id));
-    let bundle_resource_id = find_or_create_bundle_id(&client, &token, &req.bundle_id, &req.app_name).await?;
+    let bundle_resource_id = find_or_create_bundle_id(api, &req.bundle_id, &req.app_name).await?;
 
     // 2. Enable capabilities
     let mut caps = Vec::new();
@@ -429,7 +591,7 @@ pub async fn create_push_adhoc_profile(
 
     for cap in caps {
         log(&format!("Enabling capability: {}", cap));
-        let cap_body = json!({
+        let mut cap_body = json!({
             "data": {
                 "type": "bundleIdCapabilities",
                 "attributes": {
@@ -445,11 +607,24 @@ pub async fn create_push_adhoc_profile(
                 }
             }
         });
+        if api.uses_session() {
+            cap_body["data"]["relationships"]["capability"] = json!({"data": {"type": "capabilities", "id": cap}});
+        }
         // Ignore 409 Conflict if capability is already enabled
-        if let Err(e) = asc_request(&client, &token, reqwest::Method::POST, "/bundleIdCapabilities", Some(cap_body)).await {
+        if let Err(e) = api.request(reqwest::Method::POST, "/bundleIdCapabilities", Some(cap_body)).await {
+            if e.to_string() == crate::apple_id::LOGIN_REQUIRED {
+                return Err(e);
+            }
             if !is_conflict(&e) {
                 log(&format!("Note enabling {}: {}", cap, e));
             }
+        }
+    }
+    if !req.app_group_id.trim().is_empty() {
+        match api.link_app_group(&req.bundle_id, &apple_name(&req.app_name), req.app_group_id.trim()).await {
+            Ok(true) => log(&format!("Linked {}", req.app_group_id.trim())),
+            Ok(false) => {}
+            Err(error) => log(&format!("Note: the app group was not linked. Notification previews may be missing. {error}")),
         }
     }
 
@@ -487,7 +662,7 @@ pub async fn create_push_adhoc_profile(
         }
     });
 
-    let created = asc_request(&client, &token, reqwest::Method::POST, "/profiles", Some(profile_body)).await?;
+    let created = api.request(reqwest::Method::POST, "/profiles", Some(profile_body)).await?;
     let content_b64 = created
         .get("data")
         .and_then(|d| d.get("attributes"))
@@ -515,9 +690,53 @@ pub async fn create_push_adhoc_profile(
     parsed.file_path = path.to_string_lossy().into_owned();
     log(&format!("Saved new profile to {:?}", path));
     if !req.app_group_id.trim().is_empty() && parsed.app_groups.is_empty() {
-        log("Note: Apple's App Store Connect API enabled App Groups capability, but linking a specific group.* container requires assigning it once in Apple Developer Portal -> Identifiers.");
+        log("Note: the profile has no app group, so notifications may arrive without a preview. Sign in with your Apple ID, or assign a group once in Apple Developer -> Identifiers.");
     }
     Ok(parsed)
+}
+
+/// Only reuse profiles for an extension if they cover the complete set of targets.
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_extensions(
+    api: &AppleApi,
+    storage: &crate::storage::Storage,
+    request: &crate::models::PrepareAppleSigningRequest,
+    certificate: &crate::models::VaultCertificate,
+    main: &VaultProfile,
+    certificate_id: &str,
+    device_ids: &[String],
+    log: &(dyn Fn(&str) + Send + Sync),
+) -> Result<()> {
+    for bundle_id in crate::apple_id::extension_ids(&main.bundle_id_pattern, &request.extension_suffixes)? {
+        if storage.snapshot().profiles.iter().any(|profile| {
+            crate::preflight::profile_covers(profile, certificate, &bundle_id, &request.device_udids)
+        }) {
+            continue;
+        }
+        let profile_request = CreatePushProfileRequest {
+            app_name: format!("{} {}", request.app_name, &bundle_id[main.bundle_id_pattern.len() + 1..]),
+            bundle_id: bundle_id.clone(),
+            certificate_id: certificate_id.to_owned(),
+            device_ids: device_ids.to_vec(),
+            app_group_id: String::new(),
+            enable_push: false,
+            enable_communication: false,
+            enable_time_sensitive: false,
+            push_optional: true,
+        };
+        let profile = create_push_adhoc_profile(api, &profile_request, &storage.profiles_dir(), log)
+            .await.with_context(|| format!("Cannot provision extension {bundle_id}"))?;
+        let path = std::path::PathBuf::from(&profile.file_path);
+        let save = || -> Result<()> {
+            anyhow::ensure!(profile.team_id == main.team_id
+                && crate::preflight::profile_covers(&profile, certificate, &bundle_id, &request.device_udids),
+                "Apple returned an incompatible profile for extension {bundle_id}.");
+            storage.add_profile(profile)?;
+            Ok(())
+        };
+        save().inspect_err(|_| storage.remove_managed_file(&path, &storage.profiles_dir()))?;
+    }
+    Ok(())
 }
 
 /// Apple only accepts ASCII letters, digits and spaces in App ID names.
@@ -529,42 +748,54 @@ fn apple_name(name: &str) -> String {
 
 /// Returns the Bundle ID to sign with. App IDs are unique across all Apple teams, so an ID owned by
 /// another developer is replaced with the same ID plus this team's ID.
-pub async fn resolve_bundle_id(config: &AscConfig, identifier: &str, name: &str, team_id: &str) -> Result<String> {
-    let token = generate_jwt(config).await?;
-    choose_bundle_id(&build_client()?, &token, identifier, name, team_id).await
+/// An App ID of this team that carries push rights for an app that keeps its original Bundle ID.
+pub async fn notification_app_id(
+    api: &AppleApi, identifier: &str, installed: Option<&str>, name: &str, team_id: &str,
+) -> Result<String> {
+    if let Some(installed) = installed.filter(|id| crate::ipa::is_valid_bundle_id(id)) {
+        if find_bundle_id(api, installed).await?.is_some() {
+            return Ok(installed.to_owned());
+        }
+    }
+    if find_bundle_id(api, identifier).await?.is_some() {
+        return Ok(identifier.to_owned());
+    }
+    let own = format!("{identifier}.{team_id}");
+    find_or_create_bundle_id(api, &own, name).await?;
+    Ok(own)
 }
 
-async fn choose_bundle_id(client: &Client, token: &str, identifier: &str, name: &str, team_id: &str) -> Result<String> {
-    if find_bundle_id(client, token, identifier).await?.is_some() {
+pub async fn resolve_bundle_id(api: &AppleApi, identifier: &str, name: &str, team_id: &str) -> Result<String> {
+    if find_bundle_id(api, identifier).await?.is_some() {
         return Ok(identifier.to_owned());
     }
     let alternate = (!team_id.is_empty()).then(|| format!("{identifier}.{team_id}"));
     // Checked first so that repeat installs keep updating the same app.
     if let Some(alternate) = &alternate {
-        if find_bundle_id(client, token, alternate).await?.is_some() {
+        if find_bundle_id(api, alternate).await?.is_some() {
             return Ok(alternate.clone());
         }
     }
-    match (create_bundle_id(client, token, identifier, name).await, alternate) {
+    match (create_bundle_id(api, identifier, name).await, alternate) {
         (Ok(_), _) => Ok(identifier.to_owned()),
         (Err(error), Some(alternate)) if is_conflict(&error) => {
-            create_bundle_id(client, token, &alternate, name).await?;
+            create_bundle_id(api, &alternate, name).await?;
             Ok(alternate)
         }
         (Err(error), _) => Err(error),
     }
 }
 
-async fn find_bundle_id(client: &Client, token: &str, identifier: &str) -> Result<Option<String>> {
+async fn find_bundle_id(api: &AppleApi, identifier: &str) -> Result<Option<String>> {
     // The filter also returns longer identifiers, so compare the exact value.
     let query = format!("/bundleIds?limit=200&filter[identifier]={identifier}");
-    Ok(list_resources(client, token, &query).await?.iter()
+    Ok(list_resources(api, &query).await?.iter()
         .find(|item| item["attributes"]["identifier"].as_str() == Some(identifier))
         .and_then(|item| item["id"].as_str())
         .map(str::to_owned))
 }
 
-async fn create_bundle_id(client: &Client, token: &str, identifier: &str, name: &str) -> Result<String> {
+async fn create_bundle_id(api: &AppleApi, identifier: &str, name: &str) -> Result<String> {
     let body = json!({
         "data": {
             "type": "bundleIds",
@@ -575,14 +806,14 @@ async fn create_bundle_id(client: &Client, token: &str, identifier: &str, name: 
             }
         }
     });
-    let created = asc_request(client, token, reqwest::Method::POST, "/bundleIds", Some(body)).await?;
+    let created = api.request(reqwest::Method::POST, "/bundleIds", Some(body)).await?;
     created["data"]["id"].as_str().map(str::to_owned)
         .ok_or_else(|| anyhow!("Missing bundleId id in Apple response"))
 }
 
-async fn find_or_create_bundle_id(client: &Client, token: &str, identifier: &str, name: &str) -> Result<String> {
-    match find_bundle_id(client, token, identifier).await? {
+async fn find_or_create_bundle_id(api: &AppleApi, identifier: &str, name: &str) -> Result<String> {
+    match find_bundle_id(api, identifier).await? {
         Some(id) => Ok(id),
-        None => create_bundle_id(client, token, identifier, name).await,
+        None => create_bundle_id(api, identifier, name).await,
     }
 }

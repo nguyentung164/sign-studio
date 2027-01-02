@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, Eye, EyeOff } from "lucide-react";
+import { Check, ChevronDown, Eye, EyeOff, Minus } from "lucide-react";
 
 export interface SelectOption {
   value: string;
@@ -163,8 +163,11 @@ export const TonalSelect: React.FC<TonalSelectProps> = ({
 
 interface TonalCheckboxProps {
   checked: boolean;
+  indeterminate?: boolean;
   onChange: (checked: boolean) => void;
   label?: string;
+  ariaLabel?: string;
+  title?: string;
   tone?: "indigo" | "emerald" | "sky";
   disabled?: boolean;
   stopPropagation?: boolean;
@@ -181,32 +184,44 @@ const checkboxToneMap: Record<NonNullable<TonalCheckboxProps["tone"]>, string> =
  */
 export const TonalCheckbox: React.FC<TonalCheckboxProps> = ({
   checked,
+  indeterminate = false,
   onChange,
   label,
+  ariaLabel,
+  title,
   tone = "indigo",
   disabled = false,
   stopPropagation = false,
 }) => {
+  const active = checked || indeterminate;
   return (
     <button
       type="button"
       role="checkbox"
-      aria-checked={checked}
+      aria-checked={indeterminate ? "mixed" : checked}
+      aria-label={ariaLabel}
+      title={title}
       disabled={disabled}
       onClick={(e) => {
         if (stopPropagation) e.stopPropagation();
         if (!disabled) onChange(!checked);
       }}
-      className="inline-flex items-center gap-2 text-left cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed group"
+      className="inline-flex items-center gap-2 text-left cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed group focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400 rounded-[6px]"
     >
       <span
         className={`w-[17px] h-[17px] rounded-[5.5px] flex items-center justify-center transition-all duration-150 shrink-0 ${
-          checked
+          active
             ? checkboxToneMap[tone]
             : "bg-[#262c3e] group-hover:bg-[#31384f] text-transparent"
         }`}
       >
-        <Check className="w-3 h-3 stroke-[3]" />
+        {indeterminate ? (
+          <Minus key="indeterminate" className="check-pop w-3 h-3 stroke-[3]" />
+        ) : checked ? (
+          <Check key="checked" className="check-pop w-3 h-3 stroke-[3]" />
+        ) : (
+          <Check className="w-3 h-3 stroke-[3]" />
+        )}
       </span>
       {label && (
         <span className="text-xs text-slate-200 group-hover:text-white transition-colors select-none">

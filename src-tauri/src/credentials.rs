@@ -37,13 +37,14 @@ pub fn p12_id(cert_id: &str) -> String {
     format!("p12:{cert_id}")
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", windows)))]
 #[test]
-#[ignore = "Uses the active macOS Keychain with a disposable test entry"]
+#[ignore = "Uses the system credential store with a disposable test entry"]
 fn native_credential_store_round_trip() -> Result<()> {
     let id = format!("test-round-trip:{}", uuid::Uuid::new_v4());
-    let sample = b"SignStudio ephemeral test credential";
-    write(&id, sample)?;
+    // An RSA-4096 PKCS#8 key is about 2.4 KB; Windows caps one credential at 2560 bytes.
+    let sample = [0xA5u8; 2400];
+    write(&id, &sample)?;
     let result = read(&id);
     remove(&id)?;
     assert_eq!(result?.as_deref().map(Vec::as_slice), Some(sample.as_slice()));

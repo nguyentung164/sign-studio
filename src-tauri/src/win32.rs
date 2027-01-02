@@ -7,6 +7,8 @@
 pub(crate) const DARK_BG_RGB: (u8, u8, u8) = (11, 13, 18); // #0b0d12
 
 #[cfg(target_os = "windows")]
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+#[cfg(target_os = "windows")]
 const DWMWA_BORDER_COLOR: u32 = 34;
 #[cfg(target_os = "windows")]
 const DWMWA_CAPTION_COLOR: u32 = 35;
@@ -36,11 +38,18 @@ const fn rgb_to_colorref(r: u8, g: u8, b: u8) -> u32 {
 #[cfg(target_os = "windows")]
 pub(crate) fn apply_windows_borderless_dwm(window: &tauri::WebviewWindow) {
     if let Ok(hwnd) = window.hwnd() {
+        let immersive_dark_mode: u32 = 1;
         let color_none: u32 = DWMWA_COLOR_NONE;
         let caption_color = rgb_to_colorref(DARK_BG_RGB.0, DARK_BG_RGB.1, DARK_BG_RGB.2);
         // SAFETY: `hwnd.0` is a valid top-level HWND owned by `window` for the duration of this
         // call, and each attribute points to a stack-allocated `u32` (`COLORREF`) with exact size.
         unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd.0,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&immersive_dark_mode as *const u32).cast::<std::ffi::c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            );
             let _ = DwmSetWindowAttribute(
                 hwnd.0,
                 DWMWA_BORDER_COLOR,

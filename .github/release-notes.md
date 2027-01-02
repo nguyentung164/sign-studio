@@ -9,6 +9,11 @@
 
 Linux device connections require `usbmuxd`. macOS builds are ad-hoc signed and have no Apple notarization. Windows installers have no Authenticode signature.
 
+### SignStudio 1.0.8
+
+- **Startup:** Illustrated 640 × 400 splash with the SignStudio logo and live progress for the signing vault, Apple account, and devices.
+- **Window:** Center the 1380 × 880 workspace and refine the border on Windows and Linux.
+
 ### SignStudio 1.0.7
 
 - **Apple ID automatic signing & renewals:** Sign in once with an Apple ID (free or paid), scan the whole install queue before creating Apple resources, track installed apps and remaining time on **Devices**, and renew apps automatically before they expire.

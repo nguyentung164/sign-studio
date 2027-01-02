@@ -1,152 +1,100 @@
 <!doctype html>
 <html lang="vi">
-<head>
-<meta charset="UTF-8" />
-<title>SignStudio</title>
-<style>
-  @property --turn { syntax:"<angle>"; inherits:false; initial-value:0deg; }
-  :root { --canvas:#0b0d12; --ink:#f4f6fb; --soft:#a3aec6; --mute:#7480a0; --violet:#7c6cff; --blue:#5b7cfa; --sky:#38bdf8; --ok:#34d399; --warn:#fbbf24; --out:cubic-bezier(.2,.8,.2,1); --spring:cubic-bezier(.3,1.5,.5,1); }
-  * { box-sizing:border-box; user-select:none; }
-  html,body { margin:0; height:100%; overflow:hidden; background:var(--canvas); color:var(--ink); font-family:"Segoe UI Variable Text","Segoe UI",-apple-system,BlinkMacSystemFont,sans-serif; -webkit-font-smoothing:antialiased; }
-  .root { position:relative; height:100%; overflow:hidden; background:linear-gradient(140deg,#151a2b 0%,#0e1220 45%,#0a0c13 100%); }
-  .root > * { position:absolute; }
-
-  /* Light */
-  .glow { border-radius:50%; will-change:transform,opacity; }
-  .g1 { width:520px; height:400px; right:-90px; top:-90px; background:radial-gradient(closest-side,rgba(109,98,255,.55),rgba(91,124,250,.2) 55%,transparent); animation:drift 7s ease-in-out infinite alternate; }
-  .g2 { width:420px; height:300px; right:20px; bottom:-60px; background:radial-gradient(closest-side,rgba(56,189,248,.34),transparent); animation:drift 8s ease-in-out -3s infinite alternate-reverse; }
-  .g3 { width:420px; height:300px; left:-170px; bottom:-130px; background:radial-gradient(closest-side,rgba(124,108,255,.3),transparent); }
-  /* The shape is clipped inside, so that the blur also softens its edges. */
-  .ray { top:-60px; width:170px; height:460px; filter:blur(18px); transform-origin:top center; will-change:transform; }
-  .ray::before, .beam::before { content:""; position:absolute; inset:0; background:linear-gradient(var(--tint),transparent 88%); clip-path:polygon(36% 0,64% 0,100% 100%,0 100%); }
-  .r1 { --tint:rgba(165,180,252,.42); left:330px; animation:sway 6s ease-in-out infinite alternate; } .r2 { --tint:rgba(125,211,252,.34); left:490px; animation:sway 7s ease-in-out -2s infinite alternate-reverse; }
-  .dots { inset:0; background:radial-gradient(rgba(165,180,252,.2) 1px,transparent 1.3px) 0 0/22px 22px; -webkit-mask:radial-gradient(330px 240px at 74% 46%,#000,transparent); }
-  .mote { width:5px; height:5px; border-radius:50%; animation:mote 5s ease-in-out infinite; }
-
-  /* Brand */
-  .left { left:30px; top:32px; width:270px; }
-  .brand { display:flex; align-items:center; gap:15px; animation:enter .55s var(--out) both; }
-  .icon { position:relative; width:64px; height:64px; flex:none; }
-  .icon img { width:64px; height:64px; border-radius:17px; display:block; box-shadow:0 14px 36px -6px rgba(91,124,250,.8),inset 0 1px 0 #fff; }
-  .icon::after { content:""; position:absolute; inset:-7px; border-radius:23px; padding:2px; background:conic-gradient(from var(--turn),transparent 50%,var(--sky),#c4b5fd,transparent); -webkit-mask:linear-gradient(#000 0 0) content-box exclude,linear-gradient(#000 0 0); animation:orbit 2.2s linear infinite; }
-  h1 { margin:0; font-size:28px; font-weight:700; letter-spacing:-.02em; line-height:1.1; }
-  .ver { display:inline-block; margin-top:7px; padding:2px 9px; border-radius:99px; background:rgba(124,108,255,.24); font:700 11px/16px Consolas,monospace; color:#c7d2fe; }
-  .ver { opacity:0; transition:opacity .3s; } .ver.on { opacity:1; }
-  .sub { margin:18px 0 0; font-size:13px; line-height:1.55; color:var(--soft); animation:enter .55s var(--out) .06s both; }
-  .checks { margin:18px 0 0; padding:0; list-style:none; display:grid; gap:7px; width:222px; }
-  .checks li { display:flex; align-items:center; gap:10px; height:31px; padding:0 12px; border-radius:10px; background:rgba(30,37,62,.55); color:var(--mute); font-size:12px; font-weight:600; transition:color .3s,background-color .3s; animation:enter .5s var(--out) both; }
-  .checks li:nth-child(1){animation-delay:.12s}.checks li:nth-child(2){animation-delay:.18s}.checks li:nth-child(3){animation-delay:.24s}
-  .checks span:last-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .dot { width:15px; height:15px; flex:none; border-radius:50%; background:rgba(255,255,255,.1); display:grid; place-items:center; }
-  .dot svg { width:9px; height:9px; opacity:0; }
-  .checks .active { color:var(--ink); background:rgba(73,85,140,.55); }
-  .active .dot { background:none; border:2px solid rgba(199,210,254,.28); border-top-color:#c7d2fe; animation:spin .8s linear infinite; }
-  .checks .done { color:#bbf7d0; background:rgba(16,122,92,.34); } .done .dot { background:var(--ok); animation:pop .35s var(--spring); } .done .dot svg { opacity:1; }
-  .checks .note { color:#fde68a; background:rgba(180,120,10,.28); } .note .dot { background:var(--warn); animation:pop .35s var(--spring); }
-
-  /* Scene. Plays once: sign, drop into the device, notify. */
-  .scene { left:276px; top:0; width:364px; height:340px; }
-  .scene > * { position:absolute; }
-  .device { left:4px; top:112px; width:360px; height:220px; animation:land .7s var(--out) both; }
-  .device > svg { display:block; overflow:visible; animation:float 5s ease-in-out infinite; }
-  .shade { left:40px; top:236px; width:290px; height:80px; border-radius:50%; background:radial-gradient(closest-side,rgba(0,0,0,.6),transparent); }
-  .beam { left:154px; top:92px; width:80px; height:112px; --tint:rgba(125,211,252,.85); filter:blur(5px); transform-origin:top; animation:beam .9s ease-out .5s both; }
-  .box { left:166px; top:40px; width:56px; height:60px; filter:drop-shadow(0 10px 18px rgba(91,124,250,.7)); animation:enter .5s var(--out) .15s both; }
-  .box svg { animation:float 3.6s ease-in-out infinite; overflow:visible; }
-  .card { border-radius:15px; background:linear-gradient(145deg,rgba(46,55,92,.95),rgba(24,30,52,.95)); box-shadow:0 16px 34px -8px rgba(0,0,0,.65),inset 0 1px 0 rgba(255,255,255,.09); }
-  .signature { right:30px; top:34px; width:103px; height:57px; animation:enter .5s var(--out) .05s both,float 5.6s ease-in-out .6s infinite; }
-  .signed { left:36px; top:84px; display:flex; align-items:center; gap:8px; padding:9px 13px 9px 10px; font-size:11.5px; font-weight:700; animation:card .45s var(--spring) .42s both,float 6.2s ease-in-out .9s infinite; }
-  .alert { right:30px; top:258px; width:182px; display:flex; align-items:center; gap:10px; padding:10px 12px; animation:card .5s var(--spring) .95s both,float 5.2s ease-in-out 1.5s infinite; }
-  .alert b { display:block; font-size:11.5px; } .alert i { display:block; margin-top:5px; height:4px; width:92px; border-radius:4px; background:rgba(199,210,254,.28); } .alert i + i { width:60px; margin-top:4px; }
-  .bell { width:30px; height:30px; flex:none; border-radius:9px; background:linear-gradient(135deg,var(--violet),var(--sky)); display:grid; place-items:center; } .bell svg { width:17px; transform-origin:50% 10%; animation:ring .6s ease-in-out 1.2s 2; }
-  .stroke { stroke-dasharray:200; stroke-dashoffset:200; animation:draw .5s ease-in-out .08s forwards; }
-  .tick { stroke-dasharray:26; stroke-dashoffset:26; animation:draw .25s ease-out .56s forwards; }
-  .tile { transform-box:fill-box; animation:drop .5s cubic-bezier(.5,0,.3,1.2) .6s both; }
-  .ping { transform-box:fill-box; transform-origin:center; opacity:0; animation:ping .8s ease-out .95s 3; }
-
-  /* Progress */
-  .bottom { left:30px; right:30px; bottom:22px; }
-  .row { display:flex; justify-content:space-between; gap:12px; font-size:12px; color:var(--soft); margin-bottom:9px; }
-  #percent { font:700 12px Consolas,monospace; color:#c7d2fe; }
-  .track { height:6px; border-radius:9px; background:rgba(255,255,255,.08); }
-  #bar { height:100%; width:6%; border-radius:9px; background:linear-gradient(90deg,var(--violet),var(--blue) 50%,var(--sky)); box-shadow:0 0 16px rgba(91,124,250,.8); transition:width .45s var(--out); position:relative; overflow:hidden; }
-  #bar::after { content:""; position:absolute; inset:0; background:linear-gradient(90deg,transparent,rgba(255,255,255,.6),transparent); animation:shine 1.2s ease-in-out infinite; }
-
-  @keyframes enter { from { opacity:0; transform:translateY(12px); } }
-  @keyframes land { from { opacity:0; transform:translateY(34px) scale(.96); } }
-  @keyframes card { from { opacity:0; transform:translateY(16px) scale(.86); } }
-  @keyframes drift { to { transform:translate(-34px,22px) scale(1.08); opacity:.8; } }
-  @keyframes sway { from { transform:rotate(-9deg); } to { transform:rotate(8deg); } }
-  @keyframes mote { 50% { transform:translateY(-14px); opacity:.25; } }
-  @keyframes float { 50% { transform:translateY(-5px); } }
-  @keyframes spin { to { transform:rotate(360deg); } }
-  @keyframes orbit { to { --turn:360deg; } }
-  @keyframes pop { from { transform:scale(.3); } }
-  @keyframes shine { from { transform:translateX(-100%); } to { transform:translateX(100%); } }
-  @keyframes draw { to { stroke-dashoffset:0; } }
-  @keyframes beam { 0% { opacity:0; transform:scaleY(0); } 45% { opacity:1; transform:none; } 100% { opacity:.3; } }
-  @keyframes drop { from { opacity:0; transform:translateY(-96px); } 35% { opacity:1; } }
-  @keyframes ping { 0% { transform:scale(.7); opacity:.95; } 100% { transform:scale(2.1); opacity:0; } }
-  @keyframes ring { 25% { transform:rotate(16deg); } 75% { transform:rotate(-16deg); } }
-  @media (prefers-reduced-motion:reduce) { *,*::before,*::after { animation:none!important; transition:none!important; } .stroke,.tick { stroke-dashoffset:0; } }
-</style>
-</head>
-<body>
-<div class="root" data-tauri-drag-region>
-  <div class="glow g1"></div><div class="glow g2"></div><div class="glow g3"></div>
-  <div class="ray r1"></div><div class="ray r2"></div><div class="dots"></div>
-  <i class="mote" style="left:322px;top:52px;background:#a5b4fc"></i><i class="mote" style="left:606px;top:150px;background:#7dd3fc;animation-delay:-1.5s"></i><i class="mote" style="left:300px;top:292px;background:#f0abfc;animation-delay:-3s"></i><i class="mote" style="left:470px;top:22px;width:3px;height:3px;background:#fff;animation-delay:-2s"></i>
-
-  <div class="scene" aria-hidden="true">
-    <div class="shade"></div>
-    <div class="device"><svg viewBox="0 0 360 220" width="360" height="220">
-      <defs><linearGradient id="t0" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fb7185"/><stop offset="1" stop-color="#f43f5e"/></linearGradient><linearGradient id="t1" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fbbf24"/><stop offset="1" stop-color="#f97316"/></linearGradient><linearGradient id="t2" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#34d399"/><stop offset="1" stop-color="#059669"/></linearGradient><linearGradient id="t3" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#60a5fa"/><stop offset="1" stop-color="#2563eb"/></linearGradient><linearGradient id="t4" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#f472b6"/><stop offset="1" stop-color="#c026d3"/></linearGradient><linearGradient id="t5" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#2dd4bf"/><stop offset="1" stop-color="#0891b2"/></linearGradient><linearGradient id="t6" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#a78bfa"/><stop offset="1" stop-color="#7c3aed"/></linearGradient><linearGradient id="t7" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#f87171"/><stop offset="1" stop-color="#dc2626"/></linearGradient><linearGradient id="t8" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fcd34d"/><stop offset="1" stop-color="#eab308"/></linearGradient><linearGradient id="t9" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#818cf8"/><stop offset="1" stop-color="#4f46e5"/></linearGradient><linearGradient id="t10" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#4ade80"/><stop offset="1" stop-color="#16a34a"/></linearGradient><linearGradient id="brand" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#8b7cff"/><stop offset=".55" stop-color="#5b7cfa"/><stop offset="1" stop-color="#38bdf8"/></linearGradient>
-        <linearGradient id="screen" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#3b3f8f"/><stop offset=".5" stop-color="#273263"/><stop offset="1" stop-color="#123c5c"/></linearGradient>
-        <linearGradient id="edge" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#a5b4fc"/><stop offset=".5" stop-color="#4c5a92"/><stop offset="1" stop-color="#67d5fb"/></linearGradient></defs>
-      <rect transform="translate(0 14) matrix(.866 .5 -.866 .5 190 6)" width="170" height="220" rx="20" fill="#151b30"/><rect transform="translate(0 12) matrix(.866 .5 -.866 .5 190 6)" width="170" height="220" rx="20" fill="#151b30"/><rect transform="translate(0 10) matrix(.866 .5 -.866 .5 190 6)" width="170" height="220" rx="20" fill="#151b30"/><rect transform="translate(0 8) matrix(.866 .5 -.866 .5 190 6)" width="170" height="220" rx="20" fill="#222b4a"/><rect transform="translate(0 6) matrix(.866 .5 -.866 .5 190 6)" width="170" height="220" rx="20" fill="#222b4a"/><rect transform="translate(0 4) matrix(.866 .5 -.866 .5 190 6)" width="170" height="220" rx="20" fill="#222b4a"/><rect transform="translate(0 2) matrix(.866 .5 -.866 .5 190 6)" width="170" height="220" rx="20" fill="#222b4a"/>
-      <g transform="matrix(.866 .5 -.866 .5 190 6)"><rect width="170" height="220" rx="20" fill="url(#edge)"/><rect x="1.5" y="1.5" width="167" height="217" rx="18.5" fill="#0c1020"/><rect x="6" y="6" width="158" height="208" rx="15" fill="url(#screen)"/>
-        <rect x="68" y="68" width="34" height="34" rx="9" fill="#fff" fill-opacity=".1"/><g transform="translate(18 20)"><rect width="34" height="34" rx="9" fill="url(#t0)"/><g fill="none" stroke="#fff" stroke-opacity=".92" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M17 25l-7-7a4.2 4.2 0 016-6l1 1 1-1a4.2 4.2 0 016 6z"/></g></g><g transform="translate(68 20)"><rect width="34" height="34" rx="9" fill="url(#t1)"/><g fill="none" stroke="#fff" stroke-opacity=".92" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><circle cx="17" cy="17" r="4.5"/><path d="M17 8v2M17 24v2M8 17h2M24 17h2"/></g></g><g transform="translate(118 20)"><rect width="34" height="34" rx="9" fill="url(#t2)"/><g fill="none" stroke="#fff" stroke-opacity=".92" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M9 11h16v11H17l-4 4v-4H9z"/></g></g><g transform="translate(18 68)"><rect width="34" height="34" rx="9" fill="url(#t3)"/><g fill="none" stroke="#fff" stroke-opacity=".92" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><rect x="8" y="11" width="18" height="13" rx="3"/><path d="M9 13l8 6 8-6"/></g></g><g transform="translate(118 68)"><rect width="34" height="34" rx="9" fill="url(#t4)"/><g fill="none" stroke="#fff" stroke-opacity=".92" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><rect x="8" y="9" width="18" height="16" rx="5"/><circle cx="17" cy="17" r="4.2"/></g></g><g transform="translate(18 116)"><rect width="34" height="34" rx="9" fill="url(#t5)"/><g fill="none" stroke="#fff" stroke-opacity=".92" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M17 26c5-6 7-8.5 7-11a7 7 0 00-14 0c0 2.5 2 5 7 11z"/><circle cx="17" cy="15" r="2.3"/></g></g><g transform="translate(68 116)"><rect width="34" height="34" rx="9" fill="url(#t6)"/><g fill="none" stroke="#fff" stroke-opacity=".92" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M14 23V11l10-2v12"/><circle cx="12" cy="23" r="2.4"/><circle cx="22" cy="21" r="2.4"/></g></g><g transform="translate(118 116)"><rect width="34" height="34" rx="9" fill="url(#t7)"/><g fill="none" stroke="#fff" stroke-opacity=".92" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M13 10l11 7-11 7z"/></g></g><g transform="translate(18 164)"><rect width="34" height="34" rx="9" fill="url(#t8)"/><g fill="none" stroke="#fff" stroke-opacity=".92" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M17 9l2.5 5.2 5.700.8-4.1 4 1 5.7-5.1-2.7-5.1 2.7 1-5.7-4.1-4 5.7-.8z"/></g></g><g transform="translate(68 164)"><rect width="34" height="34" rx="9" fill="url(#t9)"/><g fill="none" stroke="#fff" stroke-opacity=".92" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M10 10h6a2 2 0 012 2v13a2 2 0 00-2-2h-6zM25 10h-5a2 2 0 00-2 2v13a2 2 0 012-2h5z"/></g></g><g transform="translate(118 164)"><rect width="34" height="34" rx="9" fill="url(#t10)"/><g fill="none" stroke="#fff" stroke-opacity=".92" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M10 13h14l-1 12H11zM13.5 13a3.5 3.5 0 017 0"/></g></g>
-        <rect class="ping" x="68" y="68" width="34" height="34" rx="9" fill="none" stroke="#bae6fd" stroke-width="2.5"/></g>
-      <g class="tile"><g transform="matrix(.866 .5 -.866 .5 190 6)"><g transform="translate(68 68)"><rect width="34" height="34" rx="9" fill="url(#brand)" stroke="#dbeafe" stroke-width="1.5"/><path d="M19 7l-9 12h6l-2 9 10-13h-6z" fill="#fff"/></g></g></g>
-    </svg></div>
-    <div class="beam"></div>
-    <div class="box"><svg viewBox="0 0 56 60"><path d="M28 2l25 14-25 14L3 16z" fill="#a99dff"/><path d="M3 16l25 14v29L3 45z" fill="#6a5cf0"/><path d="M53 16L28 30v29l25-14z" fill="#3b82f6"/><path d="M15.5 9l25 14v8l-5-2.800V26L10.5 11.8z" fill="#e0e7ff" fill-opacity=".85"/><text x="0" y="0" transform="matrix(.866 .5 0 1 8 37)" fill="#fff" font-size="11" font-weight="800" font-family="Segoe UI,sans-serif">IPA</text></svg></div>
-    <div class="card signature"><svg viewBox="0 0 118 64"><path class="stroke" transform="translate(-4 -3) scale(1.28 1.08)" d="M15 38c8-24 15-22 12-4s2 13 10-5 10-11 7 1 6 8 11-4 9-7 9 1 7 4 14-4" fill="none" stroke="#e0e7ff" stroke-width="2.8" stroke-linecap="round"/><rect x="15" y="49" width="88" height="2.5" rx="1" fill="#fff" fill-opacity=".14"/></svg></div>
-    <div class="card signed"><svg width="20" height="20" viewBox="-11 -11 22 22"><path d="M0-10.5l2.9 2.5 3.8-.5.8 3.7 3.3 1.9-1.5 3.5 1.5 3.5-3.3 1.9-.8 3.7-3.8-.500L0 10.5l-2.9-1.8-3.800.5-.8-3.7-3.3-1.900L-9.300.6l-1.5-3.5 3.3-1.900.8-3.7 3.800.5z" fill="#34d399"/><path class="tick" d="M-4 .5l3 3 5.5-6" fill="none" stroke="#06281c" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg><div id="signed">Đã ký</div></div>
-    <div class="card alert"><div class="bell"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 16V11a6 6 0 0112 0v5l2 2H4zM10 21h4"/></svg></div><div><b id="alert">Thông báo mới</b><i></i><i></i></div></div>
-  </div>
-
-  <div class="left">
-    <div class="brand"><div class="icon"><img src="splash-icon.png" alt="" /></div><div><h1>SignStudio</h1><span class="ver" id="version">&nbsp;</span></div></div>
-    <p class="sub" id="subtitle">Ký và cài IPA lên iPhone, iPad<br />Giữ thông báo · Tự gia hạn</p>
-    <ul class="checks" id="checks"></ul>
-  </div>
-  <div class="bottom" role="status"><div class="row"><span id="message">Đang khởi động…</span><span id="percent"></span></div><div class="track"><div id="bar"></div></div></div>
-</div>
-<script>
-  const english = (() => { try { return localStorage.getItem("signstudio_lang") === "en"; } catch { return false; } })();
-  const byId = (id) => document.getElementById(id);
-  const list = byId("checks");
-  const render = (checks) => checks.forEach(({ state, label }, index) => {
-    let item = list.children[index];
-    if (!item) {
-      item = document.createElement("li");
-      item.innerHTML = '<span class="dot"><svg viewBox="0 0 12 12" fill="none" stroke="#06281c" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6.5l2.7 2.700L10 3.5"/></svg></span><span></span>';
-      list.append(item);
-    }
-    if (item.className !== state) item.className = state;
-    item.lastElementChild.textContent = label;
-  });
-  render((english ? ["Signing vault", "Apple account", "Devices"] : ["Kho chứng chỉ", "Tài khoản Apple", "Thiết bị"]).map((label) => ({ state: "", label })));
-  if (english) { document.documentElement.lang = "en"; byId("subtitle").innerHTML = "Sign and install IPAs on iPhone and iPad<br />Keep notifications · Auto-renew"; byId("signed").textContent = "Signed"; byId("alert").textContent = "New notification"; byId("message").textContent = "Starting…"; }
-  window.updateSplash = ({ message, percent, checks }, version) => {
-    byId("message").textContent = message;
-    byId("percent").textContent = percent + "%";
-    byId("bar").style.width = percent + "%";
-    byId("version").textContent = "v" + version;
-    byId("version").className = "ver on";
-    render(checks);
-  };
-</script>
-</body>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SignStudio</title>
+    <link rel="preload" as="image" href="/splash-icon.png" />
+    <link rel="stylesheet" href="/splash.css" />
+  </head>
+  <body data-tauri-drag-region>
+    <main class="splash">
+      <svg class="scene" viewBox="0 0 350 289" aria-hidden="true">
+      <defs>
+        <linearGradient id="phone" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox">
+          <stop stop-color="#2f56a4" stop-opacity=".72"/>
+          <stop offset="1" stop-color="#102745"/>
+        </linearGradient>
+        <radialGradient id="light">
+          <stop stop-color="#5088ff" stop-opacity=".42"/>
+          <stop offset="1" stop-color="#5088ff" stop-opacity="0"/>
+        </radialGradient>
+      </defs>
+      <ellipse cx="192" cy="153" rx="154" ry="127" fill="url(#light)"/>
+      <path class="stage" d="M26 210 175 151 326 204 178 267Z" opacity=".72"/>
+      <path class="ribs" d="m53 219 148-58m-117 70 148-58m-113 72 148-59m-205 8 151 53m-110-70 151 54m-113-72 150 55"/>
+      <ellipse cx="182" cy="208" rx="106" ry="31" class="ribs" opacity=".72"/>
+      <path d="M64 120q48-10 75 33t136 49" class="trace"/>
+      <path d="M190 64q45-28 85 14t33 80" class="trace" opacity=".65"/>
+      <g class="float">
+        <g transform="translate(137 48) rotate(-13 54 79)">
+          <rect x="6" y="6" width="101" height="158" rx="19" fill="#0a1529" stroke="#314a7a"/>
+          <rect width="101" height="158" rx="19" fill="url(#phone)" stroke="#84b5ff" stroke-opacity=".7"/>
+          <rect x="7" y="8" width="87" height="142" rx="14" fill="#13223f" stroke="#4b70a8" stroke-opacity=".7"/>
+          <path d="M39 14h23M39 140h21" stroke="#a9bfff" stroke-linecap="round" stroke-opacity=".55"/>
+          <path d="M29 51h29l14 14v43H29Z" fill="#1a355f" stroke="#89b7ff"/>
+          <path d="M58 51v14h14" fill="none" stroke="#89b7ff"/>
+          <path d="M40 76h22m-22 9h15" stroke="#a8c9ff" stroke-width="2" stroke-linecap="round"/>
+          <circle cx="64" cy="103" r="14" fill="#153952" stroke="#64eddf"/>
+          <path d="m58 103 4 4 7-8" fill="none" stroke="#74f5e2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </g>
+      </g>
+      <g class="float-back">
+        <g transform="translate(230 57) rotate(7 46 27)">
+          <rect class="card" width="93" height="55" rx="10"/>
+          <circle cx="23" cy="27" r="11" fill="#223c80" stroke="#8aacff"/>
+          <path d="m19 27 3 3 6-7" stroke="#b8d1ff" stroke-width="1.6" fill="none" stroke-linecap="round"/>
+          <text x="42" y="24" class="mono secondary">BẢN KÝ</text>
+          <path d="M43 34h26" stroke="#5297ff" stroke-width="2" stroke-linecap="round"/>
+        </g>
+      </g>
+      <g class="float-back">
+        <g transform="translate(52 153) rotate(-8 37 24)">
+          <rect class="card" width="82" height="47" rx="9"/>
+          <path d="M14 14h9l5 5v13H14Z" fill="none" stroke="#7caeff"/>
+          <text x="37" y="28" class="mono ink">.IPA</text>
+        </g>
+      </g>
+      <g class="pulse">
+        <circle class="node" cx="55" cy="94" r="2.5"/>
+        <circle class="node" cx="296" cy="152" r="3"/>
+        <circle cx="271" cy="232" r="2.1" fill="#68eadb"/>
+      </g>
+      </svg>
+      <div class="brand">
+        <img src="/splash-icon.png" width="54" height="54" alt="" draggable="false" />
+        <h1>SignStudio</h1>
+        <p id="subtitle">Ký, kiểm tra và cài ứng dụng iOS.</p>
+        <ul id="checks" class="checks" aria-label="Kiểm tra khởi động"></ul>
+      </div>
+      <div class="loading" role="status">
+        <p id="message">Đang mở kho chứng chỉ và hồ sơ ký…</p>
+        <div class="track" aria-hidden="true"></div>
+      </div>
+    </main>
+    <script>
+      const message = document.getElementById("message");
+      const checklist = document.getElementById("checks");
+      const track = document.querySelector(".track");
+      try {
+        if (localStorage.getItem("signstudio_lang") === "en") {
+          document.documentElement.lang = "en";
+          document.getElementById("subtitle").textContent = "Sign, check, and install iOS apps.";
+          checklist.setAttribute("aria-label", "Startup checks");
+          message.textContent = "Opening the signing vault…";
+        }
+      } catch {}
+      window.updateSplash = ({ message: status, percent, checks }) => {
+        message.textContent = status;
+        track.style.setProperty("--progress", percent + "%");
+        track.classList.add("has-progress");
+        checklist.replaceChildren(...checks.map(({ state, label }) => {
+          const item = document.createElement("li");
+          item.dataset.state = state;
+          item.textContent = label;
+          return item;
+        }));
+      };
+    </script>
+  </body>
 </html>

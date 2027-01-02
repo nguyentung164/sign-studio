@@ -300,7 +300,7 @@ fn open_splash(app: &AppHandle) {
         .title("SignStudio")
         .inner_size(640.0, 400.0)
         .resizable(false).maximizable(false).minimizable(false)
-        .decorations(false).shadow(true).always_on_top(true).center()
+        .decorations(false).shadow(true).always_on_top(true).skip_taskbar(true).center()
         .background_color(tauri::window::Color(11, 13, 18, 255))
         // An empty window would flash before the page is drawn.
         .visible(false)

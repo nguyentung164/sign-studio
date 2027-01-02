@@ -4,10 +4,11 @@
       {
         "label": "main",
         "title": "SignStudio — iOS IPA Signer & Tweak Studio",
-        "width": 1340,
-        "height": 860,
+        "width": 1380,
+        "height": 880,
         "minWidth": 1060,
         "minHeight": 700,
+        "center": true,
         "resizable": true,
         "visible": false,
         "decorations": false,

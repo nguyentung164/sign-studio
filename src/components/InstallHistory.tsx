@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { confirm } from "@tauri-apps/plugin-dialog";
 import { RefreshCw } from "lucide-react";
+import { useConfirmation } from "./ConfirmationDialog";
 import { api } from "../lib/api";
 import { explainError } from "../lib/explainError";
 import { useI18n } from "../lib/i18n";
@@ -54,7 +54,9 @@ function Meter({ label, used, max }: { label: string; used: number; max: number 
 
 export function InstallHistory({ devices, appleId, busy, claim, reconnect, notify, onRestore }: Props) {
   const { lang } = useI18n();
+  const confirm = useConfirmation();
   const vi = lang === "vi";
+  const forgetLabel = vi ? "Bỏ theo dõi" : "Forget";
   const [rows, setRows] = useState<InstallRecord[]>([]);
   const [sync, setSync] = useState<Record<string, DeviceSync>>({});
   const [quota, setQuota] = useState<AppleQuota | null>(null);
@@ -227,9 +229,13 @@ export function InstallHistory({ devices, appleId, busy, claim, reconnect, notif
                 <button type="button" className={button} disabled={disabled || !renewable(row)} onClick={() => void renewRows([row])}>{vi ? "Gia hạn" : "Renew"}</button>
               </>}
               <button type="button" className={button} disabled={disabled} onClick={() => void perform(async () => {
-                if (await confirm(vi ? "Bỏ theo dõi app này? App trên máy được giữ nguyên nhưng sẽ không tự gia hạn nữa." :
-                  "Stop tracking this app? It stays on the device but is no longer renewed.", { title: row.name, okLabel: vi ? "Bỏ theo dõi" : "Forget", cancelLabel: vi ? "Hủy" : "Cancel" })) await forgetInstall(row.id);
-              })}>{vi ? "Bỏ theo dõi" : "Forget"}</button>
+                if (await confirm({
+                  title: row.name,
+                  message: vi ? "Bỏ theo dõi app này? App trên máy được giữ nguyên nhưng sẽ không tự gia hạn nữa." :
+                    "Stop tracking this app? It stays on the device but is no longer renewed.",
+                  confirmLabel: forgetLabel,
+                })) await forgetInstall(row.id);
+              })}>{forgetLabel}</button>
             </li>;
           })}
         </ul>

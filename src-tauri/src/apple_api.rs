@@ -156,6 +156,24 @@ impl AppleApi {
         }
     }
 
+    async fn enable_capability(&self, bundle_resource_id: &str, capability: &str) -> Result<()> {
+        let mut body = json!({
+            "data": {
+                "type": "bundleIdCapabilities",
+                "attributes": { "capabilityType": capability },
+                "relationships": { "bundleId": { "data": { "type": "bundleIds", "id": bundle_resource_id } } }
+            }
+        });
+        if self.uses_session() {
+            body["data"]["relationships"]["capability"] = json!({"data": {"type": "capabilities", "id": capability}});
+        }
+        match self.request(reqwest::Method::POST, "/bundleIdCapabilities", Some(body)).await {
+            // Apple can report a conflict for a capability that is already enabled. The profile is checked separately.
+            Err(error) if !is_conflict(&error) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
     /// Lets the app and its notification extension share data. Only an Apple ID session can link a group.
     async fn link_app_group(&self, bundle_id: &str, name: &str, group: &str) -> Result<bool> {
         let Access::Session(access) = &self.access else { return Ok(false) };
@@ -465,9 +483,9 @@ mod tests {
         assert!(request.signature.octet_bytes().len() >= 256);
     }
 
-    /// Serves `/bundleIds` like Apple: IDs containing "taken" belong to another team.
-    fn serve_bundle_ids(listener: std::net::TcpListener, requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-        let mut owned: Vec<String> = vec!["com.mine.app.extra".into()];
+    /// Serves a local fixture for App IDs, capabilities and profiles.
+    fn serve_apple_resources(listener: std::net::TcpListener, requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let mut owned: Vec<String> = ["com.mine.app.extra", "com.capability.app", "com.capability.partial"].map(str::to_owned).to_vec();
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             let mut received = Vec::new();
@@ -487,6 +505,26 @@ mod tests {
                 requests.lock().unwrap().push(format!("GET {wanted}"));
                 let found: Vec<_> = owned.iter().filter(|id| id.starts_with(wanted)).map(|id| record(id)).collect();
                 ("200 OK", json!({"data": found}))
+            } else if head.starts_with("POST /bundleIdCapabilities ") {
+                let request: Value = serde_json::from_str(&body).unwrap();
+                let capability = request["data"]["attributes"]["capabilityType"].as_str().unwrap();
+                let resource = request["data"]["relationships"]["bundleId"]["data"]["id"].as_str().unwrap();
+                requests.lock().unwrap().push(format!("ENABLE {capability} {resource}"));
+                ("201 Created", json!({"data": {}}))
+            } else if head.starts_with("POST /profiles ") {
+                let request: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(request["data"]["attributes"]["profileType"], "IOS_APP_ADHOC");
+                let resource = request["data"]["relationships"]["bundleId"]["data"]["id"].as_str().unwrap();
+                requests.lock().unwrap().push(format!("PROFILE {resource}"));
+                let id = resource.strip_prefix("res-").unwrap();
+                let variant = if id.ends_with("partial") { "dns-proxy" } else { "packet-tunnel-provider" };
+                let profile = format!(r#"<plist version="1.0"><dict>
+                    <key>ProvisionedDevices</key><array><string>device</string></array>
+                    <key>Entitlements</key><dict>
+                    <key>application-identifier</key><string>TEAM1.{id}</string>
+                    <key>com.apple.developer.networking.networkextension</key><array><string>{variant}</string></array>
+                    </dict></dict></plist>"#);
+                ("201 Created", json!({"data": {"attributes": {"profileContent": base64::engine::general_purpose::STANDARD.encode(profile)}}}))
             } else {
                 let json: Value = serde_json::from_str(&body).unwrap();
                 let id = json["data"]["attributes"]["identifier"].as_str().unwrap().to_owned();
@@ -512,7 +550,7 @@ mod tests {
         TEST_BASE.set(format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = requests.clone();
-        std::thread::spawn(move || serve_bundle_ids(listener, log));
+        std::thread::spawn(move || serve_apple_resources(listener, log));
         let api = AppleApi { http: Client::builder().no_proxy().build().unwrap(), access: Access::Key("token".into()) };
         let choose = |id: &'static str, team: &'static str| resolve_bundle_id(&api, id, "My App™ 2", team);
 
@@ -547,6 +585,27 @@ mod tests {
         let error = choose("com.denied", "TEAM1").await.unwrap_err().to_string();
         assert_eq!(error, "Apple (403 Forbidden): The key has no access.");
         assert_eq!(requests.lock().unwrap().iter().filter(|r| r.starts_with("POST")).count(), 1);
+
+        let profiles = tempfile::tempdir().unwrap();
+        let network: plist::Dictionary = serde_json::from_value(json!({
+            "com.apple.developer.networking.networkextension": ["packet-tunnel-provider"]
+        })).unwrap();
+        for bundle in ["com.capability.app", "com.capability.partial"] {
+            requests.lock().unwrap().clear();
+            let request = CreatePushProfileRequest {
+                app_name: "Fixture".into(), bundle_id: bundle.into(), app_group_id: String::new(),
+                certificate_id: "cert".into(), device_ids: vec!["device".into()],
+                enable_push: false, enable_communication: false, enable_time_sensitive: false, push_optional: true,
+            };
+            let result = create_push_adhoc_profile(&api, &request, profiles.path(), &[&network], &|_| {}).await;
+            assert_eq!(*requests.lock().unwrap(), [format!("GET {bundle}"), format!("ENABLE NETWORK_EXTENSIONS res-{bundle}"), format!("PROFILE res-{bundle}")]);
+            if bundle.ends_with("partial") {
+                assert_eq!(result.unwrap_err().to_string(), "PROFILE_CAPABILITY_MISSING com.capability.partial: NETWORK_EXTENSIONS");
+            } else {
+                assert_eq!(result.unwrap().bundle_id_pattern, bundle);
+            }
+        }
+        assert_eq!(std::fs::read_dir(profiles.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -564,6 +623,7 @@ pub async fn create_push_adhoc_profile(
     api: &AppleApi,
     req: &CreatePushProfileRequest,
     profiles_dir: &Path,
+    capability_targets: &[&plist::Dictionary],
     log: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<VaultProfile> {
     if !crate::ipa::is_valid_bundle_id(&req.bundle_id) || req.device_ids.is_empty() || req.certificate_id.is_empty() {
@@ -589,37 +649,9 @@ pub async fn create_push_adhoc_profile(
         caps.push("USERNOTIFICATIONS_TIMESENSITIVE");
     }
 
-    for cap in caps {
-        log(&format!("Enabling capability: {}", cap));
-        let mut cap_body = json!({
-            "data": {
-                "type": "bundleIdCapabilities",
-                "attributes": {
-                    "capabilityType": cap
-                },
-                "relationships": {
-                    "bundleId": {
-                        "data": {
-                            "type": "bundleIds",
-                            "id": bundle_resource_id
-                        }
-                    }
-                }
-            }
-        });
-        if api.uses_session() {
-            cap_body["data"]["relationships"]["capability"] = json!({"data": {"type": "capabilities", "id": cap}});
-        }
-        // Ignore 409 Conflict if capability is already enabled
-        if let Err(e) = api.request(reqwest::Method::POST, "/bundleIdCapabilities", Some(cap_body)).await {
-            if e.to_string() == crate::apple_id::LOGIN_REQUIRED {
-                return Err(e);
-            }
-            if !is_conflict(&e) {
-                log(&format!("Note enabling {}: {}", cap, e));
-            }
-        }
-    }
+    let mut requested: Vec<_> = caps.into_iter().map(|capability| (capability, false)).collect();
+    requested.extend(crate::capabilities::to_enable(capability_targets, None));
+    enable_signing_capabilities(api, &req.bundle_id, &bundle_resource_id, &requested, log).await?;
     if !req.app_group_id.trim().is_empty() {
         match api.link_app_group(&req.bundle_id, &apple_name(&req.app_name), req.app_group_id.trim()).await {
             Ok(true) => log(&format!("Linked {}", req.app_group_id.trim())),
@@ -678,6 +710,7 @@ pub async fn create_push_adhoc_profile(
     temp.write_all(&raw_bytes)?;
     temp.flush()?;
     let mut parsed = inspect_mobileprovision(temp.path(), None)?;
+    crate::capabilities::check_profile(temp.path(), &req.bundle_id, capability_targets)?;
     if req.enable_push && parsed.aps_environment.is_none() {
         if req.push_optional {
             log("Note: Apple returned a profile without Push Notifications.");
@@ -695,6 +728,39 @@ pub async fn create_push_adhoc_profile(
     Ok(parsed)
 }
 
+async fn enable_signing_capabilities(
+    api: &AppleApi,
+    bundle: &str,
+    resource_id: &str,
+    capabilities: &[(&str, bool)],
+    log: &(dyn Fn(&str) + Send + Sync),
+) -> Result<bool> {
+    let mut enabled = false;
+    for &(capability, required) in capabilities {
+        log(&format!("Enabling {capability} for {bundle}"));
+        match api.enable_capability(resource_id, capability).await {
+            Ok(()) => enabled = true,
+            Err(error) if error.to_string() == crate::apple_id::LOGIN_REQUIRED => return Err(error),
+            Err(error) if required => return Err(error.context(crate::capabilities::missing_error(bundle, &[capability]))),
+            Err(error) => log(&format!("Apple could not enable {capability} for {bundle}: {error}")),
+        }
+    }
+    Ok(enabled)
+}
+
+pub(crate) async fn enable_development_capabilities(
+    session: &DeveloperSession,
+    team: &DeveloperTeam,
+    bundle: &str,
+    capabilities: &[(&str, bool)],
+    log: &(dyn Fn(&str) + Send + Sync),
+) -> Result<bool> {
+    let api = AppleApi::with_session(session.clone(), team.clone())?;
+    let id = find_bundle_id(&api, bundle).await?
+        .with_context(|| format!("Apple has not returned the App ID for {bundle}."))?;
+    enable_signing_capabilities(&api, bundle, &id, capabilities, log).await
+}
+
 /// Only reuse profiles for an extension if they cover the complete set of targets.
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_extensions(
@@ -708,8 +774,11 @@ pub async fn prepare_extensions(
     log: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<()> {
     for bundle_id in crate::apple_id::extension_ids(&main.bundle_id_pattern, &request.extension_suffixes)? {
+        let suffix = &bundle_id[main.bundle_id_pattern.len()..];
+        let capabilities = request.capabilities.extension_profile(suffix);
         if storage.snapshot().profiles.iter().any(|profile| {
             crate::preflight::profile_covers(profile, certificate, &bundle_id, &request.device_udids)
+                && crate::capabilities::check_profile(Path::new(&profile.file_path), &bundle_id, &capabilities).is_ok()
         }) {
             continue;
         }
@@ -724,8 +793,7 @@ pub async fn prepare_extensions(
             enable_time_sensitive: false,
             push_optional: true,
         };
-        let profile = create_push_adhoc_profile(api, &profile_request, &storage.profiles_dir(), log)
-            .await.with_context(|| format!("Cannot provision extension {bundle_id}"))?;
+        let profile = create_push_adhoc_profile(api, &profile_request, &storage.profiles_dir(), &capabilities, log).await?;
         let path = std::path::PathBuf::from(&profile.file_path);
         let save = || -> Result<()> {
             anyhow::ensure!(profile.team_id == main.team_id

@@ -1,5 +1,6 @@
 pub mod apple_api;
 mod apple_id;
+mod capabilities;
 mod credentials;
 pub mod devices;
 pub mod github_builder;
@@ -450,8 +451,16 @@ async fn apple_quota(app: AppHandle, state: State<'_, AppState>) -> Result<apple
     apple_id::quota(&app, &config).await.map_err(|e| e.to_string())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ValidatedInputs {
+    fingerprint: String,
+    capabilities: capabilities::SigningCapabilities,
+    profile_missing_capabilities: bool,
+}
+
 #[tauri::command]
-async fn validate_inputs(ipa: IpaInfo, options: SigningOptions, device_udids: Vec<String>, state: State<'_, AppState>) -> Result<String,String> {
+async fn validate_inputs(ipa: IpaInfo, options: SigningOptions, device_udids: Vec<String>, state: State<'_, AppState>) -> Result<ValidatedInputs,String> {
     let storage = state.storage.clone();
     tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let path = Path::new(&ipa.path);
@@ -460,9 +469,17 @@ async fn validate_inputs(ipa: IpaInfo, options: SigningOptions, device_udids: Ve
             && current.file_size == ipa.file_size && current.plugins.iter().map(|p| &p.bundle_id).eq(ipa.plugins.iter().map(|p| &p.bundle_id)),
             "The selected IPA changed. Add it again.");
         preflight::validate_inputs(&current, &options, &device_udids, &storage)?;
+        let capabilities = if matches!(options.signing_mode, SigningMode::CertificateSign | SigningMode::ExportIpa) {
+            ipa::signing_capabilities(&current, &options)?
+        } else { Default::default() };
+        let profile_missing_capabilities = options.profile_id.as_deref()
+            .and_then(|id| storage.get_profile(id)).is_some_and(|profile| {
+                capabilities::check_profile(Path::new(&profile.file_path), &current.bundle_id,
+                    &capabilities.main_profile(options.keep_notifications)).is_err()
+            });
         let hash = history::hash_file(path)?;
         anyhow::ensure!(ipa.source_hash.as_ref().is_none_or(|old| old == &hash), "The IPA contents changed. Select it again.");
-        history::fingerprint_with_source(path,&options,&hash)
+        Ok(ValidatedInputs { fingerprint: history::fingerprint_with_source(path,&options,&hash)?, capabilities, profile_missing_capabilities })
     }).await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))
 }
 
@@ -939,12 +956,12 @@ async fn asc_prepare_signing(
     let _install = state.install_operation.try_lock().map_err(|_| "Installation in progress.")?;
     let _operation = state.apple_setup.try_lock().map_err(|_| "Apple setup is already running.")?;
     if let Some(config) = state.storage.get_apple_id() {
-        return apple_id::prepare_signing(&app, &state.storage, &config, &request).await.map_err(|e| e.to_string());
+        return apple_id::prepare_signing(&app, &state.storage, &config, &request).await.map_err(|e| format!("{e:#}"));
     }
     let config = state.storage.get_asc_config().ok_or("Connect Apple first.")?;
     let api = apple_api::AppleApi::with_key(&config).await.map_err(|e| e.to_string())?;
     prepare_distribution(&request, &api, &format!("asc-signing:{}", config.issuer_id), &state.storage, &app)
-        .await.map_err(|e| e.to_string())
+        .await.map_err(|e| format!("{e:#}"))
 }
 
 /// Distribution certificate and Ad Hoc profile, with an API key or a signed-in Apple ID.
@@ -1041,9 +1058,11 @@ async fn prepare_distribution(
     } else if bundle_id != request.bundle_id {
         log(&format!("{} belongs to another developer. Using {bundle_id}.", request.bundle_id));
     }
+    let capability_targets = request.capabilities.main_profile(push);
     if let Some(profile) = storage.snapshot().profiles.into_iter().find(|profile| {
         preflight::profile_covers(profile, &certificate, &bundle_id, &request.device_udids)
             && (!push || (preflight::supports_push(profile, &bundle_id) && (!profile.app_groups.is_empty() || !api.uses_session())))
+            && capabilities::check_profile(Path::new(&profile.file_path), &bundle_id, &capability_targets).is_ok()
     }) {
         log(&format!("Reusing profile {}", profile.name));
         apple_api::prepare_extensions(api, storage, request, &certificate, &profile, &certificate_id, &device_ids, &log).await?;
@@ -1064,7 +1083,7 @@ async fn prepare_distribution(
         enable_communication: push || request.rich_notifications,
         enable_time_sensitive: push || request.rich_notifications,
     };
-    let profile = apple_api::create_push_adhoc_profile(api, &profile_request, &storage.profiles_dir(), &log).await?;
+    let profile = apple_api::create_push_adhoc_profile(api, &profile_request, &storage.profiles_dir(), &capability_targets, &log).await?;
     ensure!(preflight::authorizes(&profile, &certificate), "Apple returned a profile for a different signing certificate.");
     let profile = storage.add_profile(profile)?;
     apple_api::prepare_extensions(api, storage, request, &certificate, &profile, &certificate_id, &device_ids, &log).await?;

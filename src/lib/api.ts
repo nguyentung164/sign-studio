@@ -21,6 +21,7 @@ import type {
   PlatformInfo,
   PreflightIssue,
   PrepareAppleSigningRequest,
+  ValidatedInputs,
   SigningOptions,
   TweakItem,
   VaultCertificate,
@@ -53,7 +54,7 @@ export const api = {
   preflightJob: (ipa: IpaInfo, options: SigningOptions, deviceUdids: string[]) =>
     invoke<PreflightIssue[]>("preflight_job", { ipa, options, deviceUdids }),
   validateInputs: (ipa: IpaInfo, options: SigningOptions, deviceUdids: string[]) =>
-    invoke<string>("validate_inputs", { ipa, options, deviceUdids }),
+    invoke<ValidatedInputs>("validate_inputs", { ipa, options, deviceUdids }),
   checkAppleBatch: (requests: PrepareAppleSigningRequest[]) =>
     invoke<string[]>("check_apple_batch", { requests }),
   appleQuota: () => invoke<AppleQuota>("apple_quota"),

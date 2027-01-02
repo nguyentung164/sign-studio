@@ -2,7 +2,7 @@ use crate::models::{BundleIdMode, IpaInfo, PluginInfo, SigningOptions};
 use anyhow::{anyhow, ensure, Context, Result};
 
 mod validation;
-pub(crate) use validation::{earliest_expiry, check_space, validate_component, inspect_library, validate_archive, validate_payload, verify_signed_ipa, MAX_IPA_BYTES};
+pub(crate) use validation::{earliest_expiry, check_space, signing_capabilities, validate_component, inspect_library, validate_archive, validate_payload, verify_signed_ipa, MAX_IPA_BYTES};
 use base64::Engine;
 use flate2::{read::DeflateDecoder, write::ZlibEncoder, Compression};
 use goblin::mach::MachO;

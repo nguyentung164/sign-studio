@@ -107,16 +107,18 @@ async fn renew(id: &str, automatic: bool, app: &AppHandle, state: &AppState) -> 
     ensure!(job.device_udids == [row.udid] && job.options.signing_mode == SigningMode::CertificateSign, "Invalid renewal target");
     let input = job.clone();
     let db = storage.clone();
-    let ipa = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (ipa, capabilities) = tokio::task::spawn_blocking(move || -> Result<_> {
         let path = Path::new(&input.ipa_path);
         ensure!(history::fingerprint(path,&input.options)? == input.input_fingerprint, "Source changed. Select the IPA again.");
         let ipa = ipa::inspect_ipa(path)?;
         preflight::validate_inputs(&ipa,&input.options,&input.device_udids,&db)?;
-        Ok(ipa)
+        let capabilities = ipa::signing_capabilities(&ipa, &input.options)?;
+        Ok((ipa, capabilities))
     }).await??;
     ensure!(ipa.bundle_id == row.source_bundle_id, "The original IPA changed.");
     let kept: Vec<_> = ipa.plugins.iter().filter(|p| job.options.keep_all_plugins || job.options.keep_plugins.contains(&p.name)).collect();
     let request = PrepareAppleSigningRequest {
+        capabilities,
         keep_notifications: false, notification_app_id: None,
         app_name: row.name, bundle_id: row.bundle_id.clone(), device_udids: job.device_udids.clone(),
         preferred_cert_id: job.options.cert_id.clone(), allow_bundle_change: false,

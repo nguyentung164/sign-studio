@@ -11,6 +11,7 @@ test("backend and iOS messages map to the matching next step", () => {
     ["Free app limit reached. Check installed apps before adding another. | x", /đủ số app ký miễn phí/],
     ["Insufficient disk space on E:\\out. Need 900 MiB, available 12 MiB.", /Ổ E:\\out thiếu chỗ: cần 900 MB/],
     ["com.a.vpn: the signing profile lacks required capability com.apple.developer.networking.networkextension. Select", /networking\.networkextension/],
+    ["PROFILE_CAPABILITY_MISSING com.a.vpn: NETWORK_EXTENSIONS, AUTOFILL_CREDENTIAL_PROVIDER: Apple (403 Forbidden): capability unavailable", /com\.a\.vpn.*Network Extension, AutoFill Credential Provider/],
     ["Missing a valid profile for extension com.a.widget. Prepare signing again", /tiện ích com\.a\.widget\./],
     ["Apple did not respond within 60 seconds", /Kiểm tra mạng/],
     ["invalid peer certificate: NotValidYet", /ngày giờ/],

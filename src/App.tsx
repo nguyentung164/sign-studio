@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
-import { ask } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
@@ -18,6 +17,7 @@ import {
 import { AppleAccountDialog } from "./components/AppleAccountDialog";
 import { AppleIdPrompt } from "./components/AppleIdPrompt";
 import { AppUpdateDialog } from "./components/AppUpdateDialog";
+import { ConfirmationProvider, useConfirmation, useConfirmationChoice } from "./components/ConfirmationDialog";
 import { DeviceDockPicker } from "./components/DeviceDockPicker";
 import { LogDrawer } from "./components/LogDrawer";
 import { WindowControls } from "./components/WindowControls";
@@ -79,6 +79,8 @@ type NavTab = "signer" | "devices" | "github" | "settings";
 
 function SignStudioApp() {
   const { lang, setLang, t } = useI18n();
+  const confirm = useConfirmation();
+  const choose = useConfirmationChoice();
   const [activeTab, setActiveTab] = useState<NavTab>("signer");
   const [platformInfo, setPlatformInfo] = useState<PlatformInfo | null>(null);
   const [db, setDb] = useState<AppDatabase>({
@@ -754,7 +756,16 @@ function SignStudioApp() {
         cancelled: () => cancelBatch.current,
         invalidate: invalidateResult,
         explain: (error) => explainError(error, lang),
-        confirm: (title, message) => ask(message, { title, kind: "warning", okLabel: t("install_continue"), cancelLabel: t("cancel") }),
+        confirm: (title, message, label = "install_continue") => confirm({ title, message, tone: "warning", confirmLabel: t(label) }),
+        chooseDestination: async (title, installedId, separateId) => {
+          const choice = await choose({
+            title,
+            message: `${t("install_choose_destination")}\n\n${t("install_overwrite")} · ${installedId}\n${t("install_copy")} · ${separateId}`,
+            confirmLabel: t("install_overwrite"),
+            alternateLabel: t("install_copy"),
+          });
+          return choice === "confirm" ? "update" : choice === "alternate" ? "separate" : "cancel";
+        },
         reconnect: reconnectApple,
         update: (id, patch) => {
           setSelectedJobId(id);
@@ -812,14 +823,16 @@ function SignStudioApp() {
           return `${name} · …${id.slice(-6)} · ${info}`;
         }));
         if (cancelBatch.current) return;
-        const confirmed = await ask(
-          `${item.ipa.displayName} · ${bundle}
+        const action = t(replace ? "install_replace" : "install_retry");
+        const confirmed = await confirm({
+          title: action,
+          message: `${item.ipa.displayName} · ${bundle}
 ${names.join("\n")}
 
 ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
-          { title: t(replace ? "install_replace" : "install_retry"), kind: "warning",
-            okLabel: t(replace ? "install_replace" : "install_retry"), cancelLabel: t("cancel") },
-        );
+          confirmLabel: action,
+          tone: replace ? "danger" : "warning",
+        });
         if (!confirmed) return;
       }
       if (cancelBatch.current) return;
@@ -1161,7 +1174,8 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
                   const device = devices.find((entry) => entry.udid === udid);
                   if (!device) { notify(t("guide_connect_usb"), "error"); return; }
                   const name = selectedItem.options.customDisplayName || `${selectedItem.ipa.displayName} ${copy.number}`;
-                  if (!await ask(`${t("install_clone_confirm")}\n\n${name}\n${id}`, { title: device.name, okLabel: t("install_continue"), cancelLabel: t("cancel") })) return;
+                  if (!await confirm({ title: device.name, message: `${t("install_clone_confirm")}\n\n${name}\n${id}`,
+                    confirmLabel: t("install_continue") })) return;
                   if (appOperation.current) return;
                   setSelectedDeviceUdids([udid]);
                   const options: SigningOptions = { ...selectedItem.options, signingMode: "certificate_sign",
@@ -1390,7 +1404,9 @@ ${t(replace ? "install_replace_confirm" : "install_verify_confirm")}`,
 export default function App() {
   return (
     <I18nProvider>
-      <SignStudioApp />
+      <ConfirmationProvider>
+        <SignStudioApp />
+      </ConfirmationProvider>
     </I18nProvider>
   );
 }

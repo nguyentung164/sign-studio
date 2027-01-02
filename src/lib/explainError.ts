@@ -1,5 +1,9 @@
 type Text = string | ((match: RegExpMatchArray) => string);
 
+function capabilityNames(ids: string) {
+  return ids.replaceAll("NETWORK_EXTENSIONS", "Network Extension").replaceAll("AUTOFILL_CREDENTIAL_PROVIDER", "AutoFill Credential Provider");
+}
+
 // Most specific first. Messages come from Apple, iOS and the Rust backend.
 const KNOWN: [RegExp, Text, Text][] = [
   [/APPLE_ID_LOGIN_REQUIRED/,
@@ -111,9 +115,12 @@ const KNOWN: [RegExp, Text, Text][] = [
   [/SideloadSpoofer\.dylib is missing/,
     "Chưa có SideloadSpoofer.dylib. Nhập tệp này trong Cài đặt hoặc tắt tùy chọn.",
     "SideloadSpoofer.dylib is missing. Import it in Settings or turn the option off."],
-  [/lacks required capability (\S+)/,
-    (m) => `Tài khoản ký không có quyền bắt buộc ${m[1].replace("com.apple.developer.", "")}. Bỏ tiện ích liên quan rồi cài lại.`,
-    (m) => `The signing account lacks the required ${m[1].replace("com.apple.developer.", "")} capability. Remove the affected extension.`],
+  [/PROFILE_CAPABILITY_MISSING (\S+): ([A-Z_]+(?:, [A-Z_]+)*)/,
+    (m) => `Hồ sơ ký cho ${m[1]} chưa được Apple cấp quyền ${capabilityNames(m[2])}. Dùng hồ sơ có đủ quyền hoặc dùng bản IPA không yêu cầu quyền này.`,
+    (m) => `The signing profile for ${m[1]} is missing ${capabilityNames(m[2])}. Use a profile that grants these capabilities or an IPA that does not require them.`],
+  [/lacks required capability ([\w.-]+?)(?=\.\s|\s|$)/,
+    (m) => `Hồ sơ ký chưa có quyền bắt buộc ${m[1].replace("com.apple.developer.", "")}. Chọn hồ sơ có đủ quyền hoặc dùng bản IPA không yêu cầu quyền này.`,
+    (m) => `The signing profile lacks the required ${m[1].replace("com.apple.developer.", "")} capability. Use a compatible profile or an IPA that does not require it.`],
   [/Missing a valid profile for extension (\S+?)\.(?:\s|$)/,
     (m) => `Thiếu hồ sơ ký cho tiện ích ${m[1]}. Nhập hồ sơ phù hợp hoặc bỏ chọn tiện ích này.`,
     (m) => `Extension ${m[1]} has no matching profile. Import one or deselect the extension.`],

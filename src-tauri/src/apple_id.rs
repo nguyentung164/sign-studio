@@ -707,9 +707,20 @@ async fn prepare_with(
                 request(session.add_app_id(team, name.trim(), id, None)).await.map_err(provisioning_error)?
             }
         };
+        let capability_targets = if id == main_id { signing.capabilities.main_profile(false) }
+            else { signing.capabilities.extension_profile(&id[main_id.len()..]) };
         let downloaded = read!(session.download_team_provisioning_profile(team, &app_id, None))?;
         let mut file = tempfile::NamedTempFile::new_in(storage.profiles_dir())?;
         std::io::Write::write_all(&mut file, downloaded.encoded_profile.as_ref())?;
+        if !signing.renewal && !crate::capabilities::to_enable(&capability_targets, None).is_empty() {
+            let grants = crate::capabilities::read_profile(file.path())?;
+            let missing = crate::capabilities::to_enable(&capability_targets, Some(&grants));
+            if !missing.is_empty() && crate::apple_api::enable_development_capabilities(session, team, id, &missing, &log).await? {
+                let refreshed = read!(session.download_team_provisioning_profile(team, &app_id, None))?;
+                std::fs::write(file.path(), refreshed.encoded_profile.as_ref())?;
+            }
+        }
+        crate::capabilities::check_profile(file.path(), id, &capability_targets)?;
         let mut profile = signer::inspect_mobileprovision(file.path(), None)?;
         ensure!(profile.team_id == team.team_id && profile.bundle_id_pattern == *id
             && profile.profile_type == "Development" && preflight::authorizes(&profile, &certificate),
@@ -792,6 +803,7 @@ mod tests {
 
     fn test_request() -> PrepareAppleSigningRequest {
         PrepareAppleSigningRequest {
+            capabilities: Default::default(),
             app_name: "Example".into(), bundle_id: "com.example.app".into(),
             device_udids: vec!["device".into()], preferred_cert_id: None,
             allow_bundle_change: true, rich_notifications: false,

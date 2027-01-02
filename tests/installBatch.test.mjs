@@ -18,12 +18,16 @@ function setup(...jobs) {
   const db = { appleId: { email: "fixture@example.invalid", teamId: "TEAM", teams: [{ id: "TEAM", personal: true }] }, profiles: [] };
   const context = {
     db, jobs, devices: [device("A")], explicit: false, results: {}, t: (key) => key,
-    listHistory: async () => [], cancelled: () => false, confirm: async () => true, explain: String, reconnect: async () => true,
+    listHistory: async () => [], cancelled: () => false, confirm: async () => true, chooseDestination: async () => "update",
+    explain: String, reconnect: async () => true,
     invalidate: async () => {}, update: () => {}, publish: () => {},
     api: {
       getDatabase: async () => db,
       preflightJob: async (_, options) => options.certId ? [] : [{ code: "cert_missing" }],
-      validateInputs: async (ipa) => { calls.push(["validate", ipa.path]); return "fingerprint"; },
+      validateInputs: async (ipa) => {
+        calls.push(["validate", ipa.path]);
+        return { fingerprint: "fingerprint", capabilities: { main: {}, extensions: {} }, profileMissingCapabilities: false };
+      },
       checkAppleBatch: async (requests) => {
         calls.push(["check", ...requests.map((r) => r.appName)]);
         return requests.map((r) => r.bundleId + (r.allowBundleChange ? ".TEAM" : ""));
@@ -80,6 +84,25 @@ test("explicit manual credentials never get silently replaced by Apple", async (
   item.options.certId = "existing";
   await installBatch(context);
   assert.deepEqual(calls, [["validate", "one"], ["install", "one", "A"]]);
+});
+
+test("automatic signing refreshes an otherwise valid profile that lacks a required capability", async () => {
+  const item = job("one");
+  item.options.certId = "current-cert";
+  item.options.profileId = "current-profile";
+  const { context, calls } = setup(item);
+  const validate = context.api.validateInputs;
+  const requirements = {
+    main: { "com.apple.developer.networking.networkextension": ["packet-tunnel-provider"] }, extensions: {},
+  };
+  context.api.validateInputs = async (ipa) => ({ ...await validate(ipa), capabilities: requirements, profileMissingCapabilities: true });
+  const prepare = context.api.ascPrepareSigning;
+  context.api.ascPrepareSigning = async (request) => {
+    assert.deepEqual(request.capabilities, requirements);
+    return prepare(request);
+  };
+  await installBatch(context);
+  assert.deepEqual(calls, [["validate", "one"], ["check", "one"], ["prepare", "one", "A"], ["install", "one", "A"]]);
 });
 
 test("a renewed session resumes once and only for the original team", async () => {
@@ -174,6 +197,82 @@ test("an app signed elsewhere by the same team is updated only after confirmatio
   }
   assert.deepEqual(ownCopies([{ bundleId: "com.a.copy1.TEAM", teamId: "TEAM" }, { bundleId: "com.ab", teamId: "TEAM" },
     { bundleId: "com.a.x", teamId: "OTHER" }, { bundleId: "com.a.x", teamId: "TEAM" }], "com.a", "TEAM"), ["com.a.x"]);
+});
+
+test("choose whether to update the installed app or install a separate copy", async () => {
+  for (const choice of ["update", "separate", "cancel"]) {
+    const item = job("one");
+    const { context, calls } = setup(item);
+    const bundle = item.ipa.bundleId;
+    const submissions = [];
+    const prompts = [];
+    context.api.listDeviceApps = async () => [{ bundleId: bundle, teamId: "TEAM", applicationIdentifier: "TEAM." + bundle,
+      version: "1.0", buildNumber: "1" }];
+    const prepare = context.api.ascPrepareSigning;
+    context.api.ascPrepareSigning = async (request) => {
+      const result = await prepare(request);
+      result.profile.appId = "TEAM." + request.bundleId;
+      return result;
+    };
+    context.chooseDestination = async (_, installed, separate) => {
+      assert.deepEqual([installed, separate], [bundle, bundle + ".TEAM"]);
+      return choice;
+    };
+    context.confirm = async (_, message) => { prompts.push(message); return true; };
+    const run = context.api.runBatchJobs;
+    context.api.runBatchJobs = async (requests) => { submissions.push(...requests); return run(requests); };
+    const [result] = await installBatch(context);
+    if (choice === "cancel") {
+      assert.deepEqual(calls, [["validate", "one"]]);
+      assert.equal(result.devices[0].error, "install_paused");
+      continue;
+    }
+    assert.equal(submissions.length, 1);
+    assert.equal(submissions[0].options.bundleIdMode, choice === "update" ? "preserve_original" : "custom");
+    if (choice === "separate") assert.equal(submissions[0].options.customBundleId, bundle + ".TEAM");
+    assert.equal(submissions[0].replaceUdids, undefined);
+    assert.deepEqual(prompts, []);
+  }
+});
+
+test("a different signing team or App ID offers only a separate install", async () => {
+  for (const [teamId, appId] of [["OTHER", "com.example.one"], ["TEAM", "com.example.one.TEAM"]]) {
+    const { context, calls } = setup(job("one"));
+    context.api.listDeviceApps = async () => [{ bundleId: "com.example.one", teamId,
+      applicationIdentifier: `${teamId}.${appId}`, version: "1.0", buildNumber: "1" }];
+    context.chooseDestination = async () => assert.fail("Incompatible signing identity offered for overwrite");
+    context.confirm = async (_, message, label) => {
+      assert.match(message, /install_overwrite_incompatible/);
+      assert.equal(label, "install_copy");
+      return false;
+    };
+    await installBatch(context);
+    assert.ok(!calls.some(([step]) => step === "prepare" || step === "install"));
+  }
+});
+
+test("a chosen install stops if the App ID differs or the device's app listing changes", async () => {
+  for (const scenario of ["different_app_id", "newer_build", "separate_taken"]) {
+    const { context, calls } = setup(job("one"));
+    const installed = { bundleId: "com.example.one", teamId: "TEAM",
+      applicationIdentifier: "TEAM.com.example.one", version: "1.0", buildNumber: "1" };
+    let scans = 0;
+    context.chooseDestination = async () => scenario === "separate_taken" ? "separate" : "update";
+    context.api.listDeviceApps = async () => {
+      if (++scans === 1) return [installed];
+      if (scenario === "separate_taken") return [installed, { ...installed, bundleId: "com.example.one.TEAM" }];
+      return [scenario === "newer_build" ? { ...installed, buildNumber: "2" } : installed];
+    };
+    const prepare = context.api.ascPrepareSigning;
+    context.api.ascPrepareSigning = async (request) => {
+      const result = await prepare(request);
+      result.profile.appId = `${scenario === "different_app_id" ? "OTHERPREFIX" : "TEAM"}.${request.bundleId}`;
+      return result;
+    };
+    const [result] = await installBatch(context);
+    assert.equal(result.error, `Error: ${scenario === "different_app_id" ? "install_overwrite_incompatible" : "install_destination_changed"}`);
+    assert.ok(!calls.some(([step]) => step === "install"));
+  }
 });
 
 test("App ID shortage offers to drop extensions, last item first, before registering anything", async () => {

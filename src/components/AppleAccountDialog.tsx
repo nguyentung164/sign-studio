@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ask } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   CheckCircle2,
@@ -16,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { AppleIdSignIn } from "./AppleIdSignIn";
+import { useConfirmation } from "./ConfirmationDialog";
 import { TonalPasswordInput, TonalSelect } from "./FormControls";
 import { api, pickFiles } from "../lib/api";
 import { useI18n } from "../lib/i18n";
@@ -59,6 +59,7 @@ export const AppleAccountDialog: React.FC<AppleAccountDialogProps> = ({
   children,
 }) => {
   const { lang, t } = useI18n();
+  const confirm = useConfirmation();
   const dialogRef = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
@@ -95,8 +96,8 @@ export const AppleAccountDialog: React.FC<AppleAccountDialogProps> = ({
   const handleSignOut = async () => {
     setAccountBusy(true);
     try {
-      if (ascConfig && !await ask(t("apple_sign_out_key_confirm"), {
-        title: t("apple_sign_out"), kind: "warning", okLabel: t("apple_sign_out"), cancelLabel: t("cancel"),
+      if (ascConfig && !await confirm({
+        title: t("apple_sign_out"), message: t("apple_sign_out_key_confirm"), confirmLabel: t("apple_sign_out"), tone: "danger",
       })) return;
       await api.appleSignOut();
       setIssuerId("");

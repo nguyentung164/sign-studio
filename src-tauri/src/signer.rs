@@ -355,43 +355,22 @@ fn apply_capabilities(
     output: &mut Dictionary,
     log: &dyn Fn(&str),
 ) -> Result<()> {
-    for key in [
-        "aps-environment",
-        "com.apple.security.application-groups",
-        "com.apple.developer.icloud-container-identifiers",
-        "com.apple.developer.icloud-services",
-        "com.apple.developer.ubiquity-container-identifiers",
-        "com.apple.developer.ubiquity-kvstore-identifier",
-        "com.apple.developer.associated-domains",
-        "com.apple.developer.applesignin",
-        "com.apple.developer.networking.networkextension",
-        "com.apple.developer.authentication-services.autofill-credential-provider",
-        "com.apple.developer.healthkit",
-        "com.apple.developer.in-app-payments",
-        "com.apple.developer.usernotifications.communication",
-        "com.apple.developer.usernotifications.time-sensitive",
-    ] {
+    let mut missing = Vec::new();
+    for &key in crate::capabilities::RETAINED {
         let Some(requested) = original.get(key) else { continue };
         if output.get(key) == Some(requested) || requested.as_boolean() == Some(false) {
             continue;
         }
-        let granted = grants.get(key);
-        let allowed = granted == Some(requested) || requested.as_array().is_some_and(|requested| {
-            granted.and_then(Value::as_array).is_some_and(|allowed| {
-                requested.iter().all(|item| allowed.contains(item) || allowed.iter().any(|value| {
-                    value.as_string() == Some("*") && item.as_string().is_some()
-                }))
-            })
-        });
-        if allowed {
+        if crate::capabilities::grants(grants.get(key), requested) {
             output.insert(key.into(), requested.clone());
-            continue;
+        } else if let Some(capability) = crate::capabilities::required_name(key) {
+            missing.push(capability);
+        } else {
+            log(&format!("Warning: {bundle} cannot retain {key}. Related features may be unavailable."));
         }
-        if matches!(key, "com.apple.developer.networking.networkextension"
-            | "com.apple.developer.authentication-services.autofill-credential-provider") {
-            anyhow::bail!("{bundle}: the signing profile lacks required capability {key}. Select a compatible profile or remove the affected extension.");
-        }
-        log(&format!("Warning: {bundle} cannot retain {key}. Related features may be unavailable."));
+    }
+    if !missing.is_empty() {
+        return Err(crate::capabilities::missing_error(bundle, &missing));
     }
     Ok(())
 }
@@ -685,14 +664,21 @@ fn extension_profile(
     cert: &VaultCertificate,
     bundle: &str,
     targets: &[String],
+    entitlements: &Dictionary,
 ) -> Result<VaultProfile> {
     let mut candidates: Vec<_> = profiles.iter().chain(std::iter::once(main))
         .filter(|candidate| compatible_profile(candidate, main, cert, bundle, targets, false))
         .collect();
     candidates.sort_by_key(|profile| (profile.is_wildcard, std::cmp::Reverse(profile.expires_at.as_str())));
-    candidates.into_iter()
-        .find_map(|candidate| checked_profile(candidate, main, cert, bundle, targets, false).ok())
-        .with_context(|| format!("Missing a valid profile for extension {bundle}. Prepare signing again, import the matching profile, or deselect this extension."))
+    let mut missing_capabilities = None;
+    for candidate in candidates {
+        let Ok(profile) = checked_profile(candidate, main, cert, bundle, targets, false) else { continue };
+        match crate::capabilities::check_profile(Path::new(&profile.file_path), bundle, &[entitlements]) {
+            Ok(()) => return Ok(profile),
+            Err(error) => missing_capabilities = Some(error),
+        }
+    }
+    Err(missing_capabilities.unwrap_or_else(|| anyhow!("Missing a valid profile for extension {bundle}. Prepare signing again, import the matching profile, or deselect this extension.")))
 }
 
 /// Signs an unpacked `.app` bundle (deepest-first: dylibs -> frameworks -> plugins -> main app).
@@ -802,7 +788,7 @@ pub fn sign_app_bundle(
         anyhow::ensure!(id.starts_with(&format!("{bundle}.")) && seen.insert(id.clone()),
             "Invalid or duplicate extension ID {id} for {bundle}.");
         let target = if keep_notifications { main.clone() } else {
-            extension_profile(signing_profiles, &main, cert, &id, signing_devices)?
+            extension_profile(signing_profiles, &main, cert, &id, signing_devices, &original_entitlements(pl).unwrap_or_default())?
         };
         let cs = pl.join("_CodeSignature");
         if cs.exists() {
@@ -1064,7 +1050,7 @@ mod tests {
         let (cert, key) = create_self_signed_code_signing_certificate(KeyAlgorithm::Ecdsa(EcdsaCurve::Secp256r1),
             CertificateProfile::AppleDevelopment, "TEST000001", "Test", "US", chrono::Duration::hours(1))?;
         let dir = tempfile::tempdir()?;
-        let app = dir.path().join("Main.app");
+        let app = dir.path().join("Payload/Main.app");
         let macho = |kind| -> Result<Vec<u8>> {
             Ok(MachOBuilder::new_aarch64(kind).macho_target(MachoTarget { platform: Platform::IOs,
                 minimum_os_version: "15.0.0".parse()?, sdk_version: "16.0.0".parse()? }).write_macho()?)
@@ -1091,7 +1077,14 @@ mod tests {
         let mut nested = vec![app.join("Frameworks/Kit.framework"), app.join("Frameworks/hook.dylib")];
         nested.extend(loose);
         let plugins = [app.join("PlugIns/Share.appex"), app.join("PlugIns/Widget.appex")];
-        let rights = |id: &str| format!(r#"<plist version="1.0"><dict><key>application-identifier</key><string>TEAM.{id}</string></dict></plist>"#);
+        let rights = |id: &str| {
+            let capability = match id {
+                "com.test" => "<key>com.apple.developer.networking.networkextension</key><array><string>packet-tunnel-provider</string></array>",
+                "com.test.share" => "<key>com.apple.developer.authentication-services.autofill-credential-provider</key><true/>",
+                _ => "<key>com.apple.developer.healthkit</key><true/>",
+            };
+            format!(r#"<plist version="1.0"><dict><key>application-identifier</key><string>TEAM.{id}</string>{capability}</dict></plist>"#)
+        };
         sign_bundle_tree(&app, &nested, &plugins, &rights("com.test"),
             &[rights("com.test.share"), rights("com.test.widget")], &cert, &key, false, &|_| {})?;
 
@@ -1123,7 +1116,19 @@ mod tests {
         for name in ["Assets.car", "Tweak.bundle/Plugin"] {
             assert!(files.contains_key(name), "{name} is not sealed: {:?}", files.keys().collect::<Vec<_>>());
         }
-        println!("sealed: {:?}", files.keys().collect::<Vec<_>>());
+        let ipa = dir.path().join("fixture.ipa");
+        crate::ipa::package_ipa(dir.path(), &ipa)?;
+        let ipa = crate::ipa::inspect_ipa(&ipa)?;
+        let options = serde_json::from_value(serde_json::json!({
+            "signingMode":"certificate_sign", "bundleIdMode":"preserve_original", "enableFileSharing":false,
+            "removeSupportedDevices":false, "removeWatchApp":false, "keepPlugins":["Share.appex"], "keepAllPlugins":false,
+            "fixKeychainGroups":false, "ignorePreflightErrors":false, "tweaks":[], "hookFramework":"none",
+            "sideloadSpoofer":false, "uploadChunkMb":4
+        }))?;
+        let capabilities = crate::ipa::signing_capabilities(&ipa, &options)?;
+        assert_eq!(crate::capabilities::to_enable(&capabilities.main_profile(false), None), [("NETWORK_EXTENSIONS", true)]);
+        assert_eq!(crate::capabilities::to_enable(&capabilities.extension_profile(".share"), None), [("AUTOFILL_CREDENTIAL_PROVIDER", true)]);
+        assert!(capabilities.extension_profile(".widget").is_empty());
         Ok(())
     }
 
@@ -1141,9 +1146,13 @@ mod tests {
         assert_eq!(output.get(domains), requested.get(domains));
         assert!(!output.contains_key("aps-environment"));
         assert!(warnings.borrow()[0].contains("aps-environment"));
-        requested.insert("com.apple.developer.networking.networkextension".into(),
+        let network = "com.apple.developer.networking.networkextension";
+        requested.insert(network.into(),
             Value::Array(vec![Value::String("packet-tunnel-provider".into())]));
         assert!(apply_capabilities("com.example", &requested, &grants, &mut output, &|_| {}).is_err());
+        grants.insert(network.into(), requested[network].clone());
+        apply_capabilities("com.example", &requested, &grants, &mut output, &|_| {}).unwrap();
+        assert_eq!(output.get(network), requested.get(network));
     }
 
     #[test]
@@ -1161,7 +1170,7 @@ mod tests {
         let profiles = [main.clone(), widget, share];
         let target = &["phone".into()];
         for bundle in ["com.example.widget", "com.example.share"] {
-            let matched = extension_profile(&profiles, &main, &certificate, bundle, target).unwrap();
+            let matched = extension_profile(&profiles, &main, &certificate, bundle, target, &Dictionary::new()).unwrap();
             assert_eq!(matched.bundle_id_pattern, bundle);
             let info = format!(r#"<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>{bundle}</string></dict></plist>"#);
             fs::write(dir.path().join("Info.plist"), info).unwrap();
@@ -1172,10 +1181,10 @@ mod tests {
             assert!(!xml.contains("TEAM.shared"));
             assert!(build_entitlements_xml(dir.path(), &main, false, &[], Target::OwnId, &|_| {}).is_err());
         }
-        assert!(extension_profile(&profiles, &main, &certificate, "com.example.other", target).is_err());
-        assert!(extension_profile(&profiles, &main, &certificate, "com.example.widget", &["pad".into()]).is_err());
+        assert!(extension_profile(&profiles, &main, &certificate, "com.example.other", target, &Dictionary::new()).is_err());
+        assert!(extension_profile(&profiles, &main, &certificate, "com.example.widget", &["pad".into()], &Dictionary::new()).is_err());
         certificate.fingerprint_sha256 = "different".into();
-        assert!(extension_profile(&profiles, &main, &certificate, "com.example.widget", target).is_err());
+        assert!(extension_profile(&profiles, &main, &certificate, "com.example.widget", target, &Dictionary::new()).is_err());
     }
 }
 

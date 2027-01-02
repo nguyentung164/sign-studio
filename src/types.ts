@@ -310,7 +310,19 @@ export interface AscDevice {
   model: string;
 }
 
+export interface SigningCapabilities {
+  main: Record<string, unknown>;
+  extensions: Record<string, Record<string, unknown>>;
+}
+
+export interface ValidatedInputs {
+  fingerprint: string;
+  capabilities: SigningCapabilities;
+  profileMissingCapabilities: boolean;
+}
+
 export interface PrepareAppleSigningRequest {
+  capabilities?: SigningCapabilities;
   renewal?: boolean;
   /** App ID of the installed copy, so an update keeps its data. */
   notificationAppId?: string;

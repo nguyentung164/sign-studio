@@ -297,6 +297,8 @@ pub struct CreatePushProfileRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrepareAppleSigningRequest {
+    #[serde(default)]
+    pub(crate) capabilities: crate::capabilities::SigningCapabilities,
     /// App ID of the copy on the device. Signing with it again updates that copy and keeps its data.
     #[serde(default)]
     pub notification_app_id: Option<String>,

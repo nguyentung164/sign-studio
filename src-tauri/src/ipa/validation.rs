@@ -446,6 +446,38 @@ pub(crate) fn verify_signed_ipa(path: &Path, expected_id: &str, targets: &[Strin
     validate_targets(&mut archive, &root, expected_id, None, targets)
 }
 
+/// Read the original signature before modifying the IPA. Ignore extensions the user deselected.
+pub(crate) fn signing_capabilities(ipa: &IpaInfo, options: &SigningOptions) -> Result<crate::capabilities::SigningCapabilities> {
+    use crate::capabilities::{retained_requests, SigningCapabilities};
+    let mut archive = ZipArchive::new(File::open(&ipa.path)?)?;
+    let (root, _) = app_root(&mut archive)?;
+    let read = |archive: &mut ZipArchive<File>, folder: &str, executable: &str| -> Result<Dictionary> {
+        validate_component(executable)?;
+        let binary = format!("{folder}{executable}");
+        let bytes = read_bounded(archive, &binary, MAX_BINARY_BYTES)?;
+        let entitlements = crate::signer::signed_entitlements(&bytes)
+            .with_context(|| format!("Cannot read signing capabilities for {binary}"))?;
+        Ok(retained_requests(&entitlements))
+    };
+    let mut requirements = SigningCapabilities {
+        main: read(&mut archive, &root, &ipa.executable_name)?,
+        ..Default::default()
+    };
+    for extension in ipa.plugins.iter().filter(|plugin| options.keep_all_plugins || options.keep_plugins.contains(&plugin.name)) {
+        let suffix = extension.bundle_id.strip_prefix(&ipa.bundle_id).filter(|suffix| suffix.starts_with('.'))
+            .with_context(|| format!("Invalid extension Bundle ID: {}", extension.bundle_id))?;
+        validate_component(&extension.name)?;
+        let folder = format!("{root}PlugIns/{}/", extension.name);
+        let info: Dictionary = plist::from_bytes(&read_zip_entry(&mut archive, &format!("{folder}Info.plist"))?)?;
+        let executable = get_str(&info, "CFBundleExecutable").with_context(|| format!("Missing executable name in {folder}"))?;
+        let rights = read(&mut archive, &folder, &executable)?;
+        if !rights.is_empty() {
+            requirements.extensions.insert(suffix.to_owned(), rights);
+        }
+    }
+    Ok(requirements)
+}
+
 pub(crate) fn validate_payload(
     ipa: &IpaInfo,
     options: &SigningOptions,

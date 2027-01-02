@@ -1,7 +1,7 @@
 import type { api as commands } from "./api";
 import type { InstallRecord } from "./renewals";
 import {
-  FREE_APP_LIMIT, accountKey, choicesAccepted, combineResults, compareVersions, deviceIssues, keptPlugins, localFailure,
+  FREE_APP_LIMIT, accountKey, alternateId, choicesAccepted, combineResults, compareVersions, deviceIssues, keptPlugins, localFailure,
   ownCopies, pendingTargets, signingRequest, wantsProfile,
 } from "./installPlan.ts";
 import type { TranslationKey } from "./i18n";
@@ -21,7 +21,8 @@ interface BatchContext {
   results: Record<string, BatchJobResult>;
   explicit: boolean;
   t: (key: TranslationKey) => string;
-  confirm: (title: string, message: string) => Promise<boolean>;
+  confirm: (title: string, message: string, label?: TranslationKey) => Promise<boolean>;
+  chooseDestination: (title: string, installedId: string, separateId: string) => Promise<"update" | "separate" | "cancel">;
   explain: (error: unknown) => string;
   cancelled: () => boolean;
   reconnect: () => Promise<boolean>;
@@ -38,7 +39,13 @@ interface Plan {
   inputFingerprint: string;
   request?: PrepareAppleSigningRequest;
   bundleId: string;
+  destinationChoice?: "update" | "separate";
   error?: string;
+}
+
+function canReuseInstalledBundle(app: InstalledAppInfo, teamId: string | null | undefined) {
+  const signedBundle = app.applicationIdentifier?.split(".").slice(1).join(".");
+  return (!teamId || !app.teamId || app.teamId === teamId) && (!signedBundle || signedBundle === app.bundleId);
 }
 
 /** Check every local input before making any changes to a developer account. */
@@ -118,7 +125,9 @@ export async function installBatch(context: BatchContext) {
       }
       if (!exportOnly) plan.targets = valid;
       if (!exportOnly && !plan.targets.length) continue;
-      plan.inputFingerprint = await api.validateInputs(ipa, options, plan.targets);
+      const input = await api.validateInputs(ipa, options, plan.targets);
+      plan.inputFingerprint = input.fingerprint;
+      prepare ||= canSignAutomatically(options.signingMode, [], isApple, plan.targets.length, input.profileMissingCapabilities);
       if (options.signingMode === "normal_install") {
         if ((options.bundleIdMode === "custom" || options.tweaks.length || options.customDisplayName ||
           options.customIconPath || options.customVersion || options.customMinIos || options.enableFileSharing ||
@@ -139,6 +148,29 @@ export async function installBatch(context: BatchContext) {
       }
       if (prepare) {
         const request = signingRequest(job, plan.targets);
+        request.capabilities = input.capabilities;
+        if (request.allowBundleChange && teamId && !exportOnly && plan.targets.length === 1) {
+          const device = devices.find(({ udid }) => udid === plan.targets[0])!;
+          const installed = await readApps(device.udid);
+          const original = installed?.find((app) => app.bundleId === ipa.bundleId);
+          if (installed && original && canReuseInstalledBundle(original, teamId)) {
+            const used = new Set(installed.map((app) => app.bundleId.toLowerCase()));
+            const teamBundle = `${ipa.bundleId}.${teamId}`;
+            const separateId = used.has(teamBundle.toLowerCase()) ? alternateId(ipa.bundleId, teamId, used)?.id : teamBundle;
+            if (separateId) {
+              const title = [ipa.displayName, device.name, device.udid.slice(-6)].join(" · ");
+              const choice = await context.chooseDestination(title, original.bundleId, separateId);
+              if (choice === "cancel" || cancelled()) {
+                plan.targets = [];
+                plan.retained.push(localFailure(device.udid, t("install_paused")));
+                continue;
+              }
+              plan.destinationChoice = choice;
+              request.bundleId = choice === "update" ? original.bundleId : separateId;
+              request.allowBundleChange = false;
+            }
+          }
+        }
         if (request.allowBundleChange && teamId) {
           // Do not pick an arbitrary clone or overwrite an explicit destination.
           const known = new Set(history.filter((r) => r.status === "installed" && r.teamId === teamId
@@ -173,6 +205,7 @@ export async function installBatch(context: BatchContext) {
     const check = async (batch: Plan[]) => {
       const ids = await withSession(() => api.checkAppleBatch(batch.map((plan) => plan.request!)));
       if (ids.length !== batch.length || ids.some((id) => !id)) throw new Error(t("readiness_failed"));
+      if (batch.some((plan, i) => plan.destinationChoice && ids[i] !== plan.request!.bundleId)) throw new Error(t("check_profile_bundle"));
       batch.forEach((plan, i) => { plan.bundleId = ids[i]; });
     };
     try {
@@ -187,7 +220,9 @@ export async function installBatch(context: BatchContext) {
         for (const plan of extended.reverse()) {
           const options = { ...plan.item.options, keepAllPlugins: false, keepPlugins: [] };
           plan.item = { ...plan.item, options };
-          plan.request = { ...plan.request!, extensionSuffixes: [], richNotifications: false };
+          const { capabilities } = plan.request!;
+          plan.request = { ...plan.request!, extensionSuffixes: [], richNotifications: false,
+            capabilities: capabilities && { main: capabilities.main, extensions: {} } };
           update(plan.item.jobId, { options });
           try { await check(applePlans); failure = null; break; }
           catch (next) { failure = next; if (!String(next).includes("APPLE_QUOTA: App ID limit")) break; }
@@ -268,10 +303,13 @@ export async function installBatch(context: BatchContext) {
       const olderIds = history.filter((r) => r.udid === udid && r.status === "installed" && r.sourceBundleId === ipa.bundleId)
         .map((r) => r.bundleId);
       const original = installed?.find((a) => a.bundleId === ipa.bundleId || olderIds.includes(a.bundleId));
-      if (!current && original && bundleId !== original.bundleId && options.bundleIdMode !== "custom"
-        && !await confirm(title, t("install_separate") + "\n" + bundleId)) {
-        block(t("install_paused"));
-        continue;
+      if (!current && original && bundleId !== original.bundleId && options.bundleIdMode !== "custom" && !plan.destinationChoice) {
+        const cannotUpdate = !options.keepNotifications && !canReuseInstalledBundle(original, signingTeam);
+        const message = [cannotUpdate && t("install_overwrite_incompatible"), t("install_separate"), bundleId].filter(Boolean).join("\n");
+        if (!await confirm(title, message, "install_copy")) {
+          block(t("install_paused"));
+          continue;
+        }
       }
       if (current) {
         const delta = compareVersions(version, current.version);
@@ -326,7 +364,7 @@ export async function installBatch(context: BatchContext) {
             throw new Error(t("install_previous_team"));
           }
           const keepsId = options.keepNotifications;
-          if (db.appleId && !keepsId && profile.bundleIdPattern !== plan.bundleId) throw new Error(t("check_profile_bundle"));
+          if ((db.appleId || plan.destinationChoice) && !keepsId && profile.bundleIdPattern !== plan.bundleId) throw new Error(t("check_profile_bundle"));
           options = { ...options, keychainIdentity: null, certId: certificate.id, profileId: profile.id };
           if (!keepsId && profile.bundleIdPattern !== ipa.bundleId) {
             options.bundleIdMode = "custom";
@@ -335,6 +373,24 @@ export async function installBatch(context: BatchContext) {
           update(jobId, { options });
           const issues = await api.preflightJob(ipa, options, targets);
           if (issues.length) throw new Error(issues.map(issueMessage).join("\n"));
+        }
+        if (plan.destinationChoice) {
+          const [udid] = targets;
+          const liveApps = await api.listDeviceApps(udid).catch(() => undefined);
+          if (!liveApps) throw new Error(t("install_destination_changed"));
+          const current = liveApps.find((app) => app.bundleId === plan.bundleId);
+          if (plan.destinationChoice === "separate") {
+            if (current) throw new Error(t("install_destination_changed"));
+          } else {
+            const previous = apps.get(udid)?.find((app) => app.bundleId === plan.bundleId);
+            if (!current || !previous || current.version !== previous.version || current.buildNumber !== previous.buildNumber) {
+              throw new Error(t("install_destination_changed"));
+            }
+            if ((current.teamId && current.teamId !== (profile?.teamId || teamId))
+              || (current.applicationIdentifier && current.applicationIdentifier !== profile?.appId)) {
+              throw new Error(t("install_overwrite_incompatible"));
+            }
+          }
         }
         // iOS only updates an app signed with the same App ID. The first switch has to replace it.
         const replaceUdids: string[] = [];
